@@ -1,6 +1,6 @@
 {
   "name": "t3-board-bridge",
-  "module": "index.ts",
+  "main": "src/bridge-daemon.mjs",
   "type": "module",
   "private": true,
   "scripts": {

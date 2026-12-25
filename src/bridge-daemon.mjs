@@ -15,104 +15,24 @@ import {
   readJsonFile,
   writeJsonFile,
 } from "./config.mjs";
+import {
+  appendLog,
+  forwardWebHandler,
+  isPidAlive,
+  quietSqliteWarning,
+  readBody,
+  sendJson,
+} from "./http-utils.mjs";
 import { authorOf } from "./summarizers.mjs";
 import { LocalT3Client } from "./t3-client.mjs";
 
-// Silence Node's experimental SQLite warning (matches vb serve).
-const origEmitWarning = process.emitWarning;
-process.emitWarning = (warning, ...rest) => {
-  const msg = typeof warning === "string" ? warning : warning?.message || "";
-  if (/SQLite is an experimental feature/.test(msg)) return;
-  return origEmitWarning.call(process, warning, ...rest);
-};
+quietSqliteWarning();
 
 const IDENTITIES_FILE = "identities.json";
 const WAKES_FILE = "wake-log.json";
 const PID_FILE = path.join(STATE_DIR, "bridge.pid");
-const LOG_FILE = path.join(STATE_DIR, "bridge.log");
 const MAX_WAKE_LOG = 100;
 const DEFAULT_COALESCE_MS = 3000;
-
-function appendLog(line) {
-  try {
-    ensureStateDir();
-    fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${line}\n`, "utf8");
-  } catch {}
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function forwardWebHandler(handler, origin, req, res) {
-  const controller = new AbortController();
-  res.on("close", () => controller.abort());
-  try {
-    let body;
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      const chunks = [];
-      for await (const chunk of req) chunks.push(chunk);
-      if (chunks.length > 0) body = new Uint8Array(Buffer.concat(chunks));
-    }
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (typeof v === "string") headers.set(k, v);
-      else if (Array.isArray(v)) for (const item of v) headers.append(k, item);
-    }
-    const webReq = new Request(`${origin}${req.url || "/"}`, {
-      method: req.method || "GET",
-      headers,
-      ...(body ? { body } : {}),
-      signal: controller.signal,
-    });
-    const webRes = await handler(webReq);
-    const outHeaders = {};
-    webRes.headers.forEach((value, key) => {
-      outHeaders[key] = value;
-    });
-    res.writeHead(webRes.status, outHeaders);
-    if (webRes.body) {
-      try {
-        for await (const chunk of webRes.body) res.write(chunk);
-      } catch {}
-    }
-    res.end();
-  } catch (err) {
-    if (!res.headersSent) {
-      sendJson(res, 500, { ok: false, error: err?.message || String(err) });
-    } else {
-      res.end();
-    }
-  }
-}
-
-function readBody(req) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const raw = Buffer.concat(chunks).toString("utf8");
-      if (!raw) return resolve({});
-      try {
-        resolve(JSON.parse(raw));
-      } catch (err) {
-        reject(new Error(`Invalid JSON body: ${err.message}`));
-      }
-    });
-    req.on("error", reject);
-  });
-}
-
-function sendJson(res, status, data) {
-  res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify(data));
-}
 
 function actorMatchesProfile(actor, profile, localPrincipal) {
   if (!actor || !profile) return false;
@@ -281,6 +201,7 @@ export class BoardT3BridgeDaemon {
       profile,
       authToken: issueToken ? crypto.randomBytes(12).toString("hex") : null,
       muted: false,
+      mutedReason: null,
       watchedTaskIds: [],
       leafModeTaskIds: [],
       intermediateTaskIds: [],
@@ -786,6 +707,7 @@ export class BoardT3BridgeDaemon {
         changed = true;
       } else if (!rec.muted && idleMs > IDLE_MUTE_MS) {
         rec.muted = true;
+        rec.mutedReason = "idle";
         muted.push({ threadId: tid, profile: rec.profile });
         changed = true;
       }
@@ -918,7 +840,13 @@ export class BoardT3BridgeDaemon {
     switch (name) {
       case "board_read": {
         const res = await this.board.read({ ...args, profile });
-        if (res?.me) res.me.identityMode = identityMode;
+        if (res?.me) {
+          res.me.identityMode = identityMode;
+          if (identity?.muted) {
+            res.me.muted = true;
+            res.me.mutedReason = identity.mutedReason || "manual";
+          }
+        }
         return this._withAuthWarning(res);
       }
 
@@ -929,13 +857,15 @@ export class BoardT3BridgeDaemon {
         if (args.action === "mute") {
           if (!identity) throw new Error("Not bound to a T3 thread yet.");
           identity.muted = true;
+          identity.mutedReason = "manual";
           this._persistIdentities();
           this._reconcileInboxWatchers();
-          return { ok: true, muted: true, profile };
+          return { ok: true, muted: true, mutedReason: "manual", profile };
         }
         if (args.action === "unmute") {
           if (!identity) throw new Error("Not bound to a T3 thread yet.");
           identity.muted = false;
+          identity.mutedReason = null;
           this._persistIdentities();
           this._reconcileInboxWatchers();
           return { ok: true, muted: false, profile };
@@ -1111,6 +1041,19 @@ export class BoardT3BridgeDaemon {
   }
 
   async stop() {
+    if (this.leaseTimer) clearInterval(this.leaseTimer);
+    if (this.pruneTimer) clearInterval(this.pruneTimer);
+    for (const bucket of this.pendingWakes.values()) {
+      if (bucket.timer) clearTimeout(bucket.timer);
+    }
+    this.pendingWakes.clear();
+    if (this.globalWatchAbort) this.globalWatchAbort.abort();
+    for (const watcher of this.inboxWatchers.values()) {
+      watcher.abort.abort();
+    }
+    this.inboxWatchers.clear();
+    this.t3.stopEventStream();
+    await this.t3.resetConnection();
     try {
       if (this.server) this.server.close();
     } catch {}

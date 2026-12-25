@@ -132,7 +132,7 @@ export class LocalBoardOps {
       me: {
         actor: me.actor,
         handle: me.handle,
-        profile: me.profile,
+        profile: me.profile ?? profile ?? me.handle,
         mention: `@${me.handle}`,
       },
       channels: (channelsPage.channels || []).map((c) => ({

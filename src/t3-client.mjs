@@ -1,7 +1,6 @@
 import crypto from "node:crypto";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import http from "node:http";
-import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
@@ -14,8 +13,6 @@ import {
 } from "./config.mjs";
 
 const EXPIRING_SOON_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
-
-const execFileAsync = promisify(execFile);
 const OAUTH_FILE = "t3-oauth.json";
 
 function base64Url(buf) {
@@ -207,6 +204,7 @@ export class LocalT3Client {
         };
         writeJsonFile(OAUTH_FILE, this.auth);
         await this.resetConnection();
+        this.stopEventStream();
         this.startEventStream();
         console.error("[t3-client] Local OAuth connected! Full mcp-auto-steer + events active.");
       })
@@ -378,19 +376,6 @@ export class LocalT3Client {
     return { delivered: true, via: "cli-fallback", result: parsed };
   }
 
-  async listThreads(limit = 25) {
-    if (this.auth?.accessToken) {
-      const res = await this.callMcpTool("t3_thread_list", { allProjects: true, limit });
-      if (res !== null) return res;
-    }
-    const args = ["thread", "list", "--json"];
-    const { stdout } =
-      process.platform === "win32"
-        ? await execFileAsync("cmd.exe", ["/c", T3_CLI_PATH, ...args], { timeout: 15_000 })
-        : await execFileAsync(T3_CLI_PATH, args, { timeout: 15_000 });
-    return JSON.parse(stdout.trim());
-  }
-
   onMilestone(fn) {
     this.eventListeners.add(fn);
     return () => this.eventListeners.delete(fn);
@@ -458,33 +443,44 @@ export class LocalT3Client {
       return JSON.parse(text);
     };
 
-    try {
+    const eventTypes = ["thread.run_settled", "thread.needs_input"];
+    const cursors = new Map();
+
+    const initAndPrime = async () => {
+      sessionId = null;
       await rpc("initialize", {
         protocolVersion: "2025-03-26",
         capabilities: {},
         clientInfo: { name: "t3-board-bridge-events", version: "0.1.0" },
       });
-    } catch (err) {
-      this.eventStatus = `error:${err.message}`;
-      return;
-    }
+      // Prime missing cursors so we only react to fresh events after startup.
+      for (const type of eventTypes) {
+        if (cursors.has(type)) continue;
+        try {
+          const res = await rpc("events/poll", {
+            type,
+            parameters: { includeSubagentChildren: true },
+            maxEvents: 100,
+          });
+          if (res?.result?.cursor) cursors.set(type, res.result.cursor);
+        } catch {}
+      }
+    };
 
-    const eventTypes = ["thread.run_settled", "thread.needs_input"];
-    const cursors = new Map();
-
-    // Prime cursors so we only react to fresh events after startup.
-    for (const type of eventTypes) {
-      try {
-        const res = await rpc("events/poll", {
-          type,
-          parameters: { includeSubagentChildren: true },
-          maxEvents: 100,
-        });
-        if (res?.result?.cursor) cursors.set(type, res.result.cursor);
-      } catch {}
-    }
-
+    let initialized = false;
     while (!signal.aborted) {
+      if (!initialized) {
+        try {
+          await initAndPrime();
+          initialized = true;
+          this.eventStatus = "live";
+        } catch (err) {
+          if (signal.aborted) break;
+          this.eventStatus = "retrying";
+          await new Promise((r) => setTimeout(r, 4000));
+          continue;
+        }
+      }
       for (const type of eventTypes) {
         if (signal.aborted) break;
         try {
@@ -511,8 +507,11 @@ export class LocalT3Client {
           this.eventStatus = "live";
         } catch (err) {
           if (signal.aborted) break;
+          initialized = false;
+          sessionId = null;
           this.eventStatus = "retrying";
           await new Promise((r) => setTimeout(r, 4000));
+          break;
         }
       }
       await new Promise((r) => setTimeout(r, 2000));
