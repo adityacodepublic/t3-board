@@ -1,5 +1,6 @@
 import { board } from "@vercel/board";
-import { BOARD_URL, readJsonFile, writeJsonFile } from "./config.mjs";
+import { local } from "@vercel/board/backend-local";
+import { BOARD_DIR, readJsonFile, writeJsonFile } from "./config.mjs";
 import {
   summarizeClaimedTask,
   summarizeInboxItem,
@@ -13,27 +14,44 @@ import {
 
 const CLAIMS_FILE = "claims.json";
 
-// Force @vercel/board to talk ONLY to the local board URL.
-process.env.BOARD_URL = BOARD_URL;
-
 export class LocalBoardOps {
   constructor() {
-    this.rootBoard = board();
+    // Run @vercel/board's local SQLite backend directly in-process (zero external HTTP hops, zero cloud risk).
+    this.backend = local({ dir: BOARD_DIR });
+    this.rootBoard = board({ backend: this.backend, basePath: "/api/board" });
     this.claims = readJsonFile(CLAIMS_FILE, {});
     this.localHandle = null;
     this.localPrincipal = null;
   }
 
+  async close() {
+    try {
+      await this.backend?.close();
+    } catch {}
+  }
+
   async verifyLocalOnly() {
     const me = await this.rootBoard.me();
-    if (!String(me.actor || "").startsWith("local:")) {
+    const actor = String(me.actor || "");
+    if (!actor.startsWith("board:client") && !actor.startsWith("local:")) {
       throw new Error(
-        `Safety abort: board() resolved to non-local actor "${me.actor}". Expected local:* from ${BOARD_URL}.`,
+        `Safety abort: board() resolved to non-local actor "${actor}". Expected in-process local backend.`,
       );
     }
     this.localHandle = me.handle;
     this.localPrincipal = me.principal;
     return me;
+  }
+
+  mentionForProfile(profile) {
+    const clean = String(profile || "").trim();
+    if (!clean) return `@${this.localHandle || "client"}`;
+    if (clean.startsWith("@")) return clean;
+    if (clean.includes("/")) return `@${clean}`;
+    if (String(this.localPrincipal || "").startsWith("board:client")) {
+      return `@${clean}`;
+    }
+    return `@${this.localHandle}/${clean}`;
   }
 
   forProfile(profile) {

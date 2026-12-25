@@ -25,11 +25,11 @@ async function isBridgeHealthy() {
   }
 }
 
-async function launchSupervisorOutsideJob() {
-  const supervisorPath = path.join(ROOT_DIR, "src", "supervisor.mjs");
+async function launchDaemonOutsideJob() {
+  const daemonPath = path.join(ROOT_DIR, "src", "bridge-daemon.mjs");
   if (process.platform === "win32") {
     const vbsPath = path.join(ROOT_DIR, "src", "launch-hidden.vbs");
-    // Launch via Windows Task Scheduler so the supervisor runs outside T3 Code's Windows Kill Job Object.
+    // Launch via Windows Task Scheduler so the daemon runs outside T3 Code's Windows Kill Job Object.
     try {
       let exists = false;
       try {
@@ -68,7 +68,7 @@ async function launchSupervisorOutsideJob() {
   }
 
   // Non-Windows (or fallback if Task Scheduler is unavailable).
-  const child = spawn(process.execPath, [supervisorPath], {
+  const child = spawn(process.execPath, [daemonPath], {
     cwd: ROOT_DIR,
     detached: true,
     stdio: "ignore",
@@ -81,7 +81,7 @@ async function ensureBridgeRunning() {
   if (await isBridgeHealthy()) return true;
   if (!startingBridgePromise) {
     startingBridgePromise = (async () => {
-      await launchSupervisorOutsideJob();
+      await launchDaemonOutsideJob();
       const deadline = Date.now() + 15_000;
       while (Date.now() < deadline) {
         if (await isBridgeHealthy()) return true;
@@ -133,7 +133,7 @@ async function invokeDaemon(name, args) {
     const started = await ensureBridgeRunning();
     if (!started) {
       throw new Error(
-        `Local T3-Board Bridge Daemon could not auto-start at ${BRIDGE_URL}. Start it manually with: node src/supervisor.mjs (cause: ${err?.message || err})`,
+        `Local T3-Board daemon could not auto-start at ${BRIDGE_URL}. Start it manually with: node src/bridge-daemon.mjs (cause: ${err?.message || err})`,
       );
     }
     res = await postToolToDaemon(name, args);

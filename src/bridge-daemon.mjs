@@ -1,20 +1,96 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
+import { inspector } from "@vercel/board/inspect";
 import { LocalBoardOps } from "./board-ops.mjs";
 import {
+  BOARD_DIR,
   BOARD_URL,
   BRIDGE_HOST,
   BRIDGE_PORT,
+  BRIDGE_URL,
+  STATE_DIR,
+  ensureStateDir,
   readJsonFile,
   writeJsonFile,
 } from "./config.mjs";
 import { authorOf } from "./summarizers.mjs";
 import { LocalT3Client } from "./t3-client.mjs";
 
+// Silence Node's experimental SQLite warning (matches vb serve).
+const origEmitWarning = process.emitWarning;
+process.emitWarning = (warning, ...rest) => {
+  const msg = typeof warning === "string" ? warning : warning?.message || "";
+  if (/SQLite is an experimental feature/.test(msg)) return;
+  return origEmitWarning.call(process, warning, ...rest);
+};
+
 const IDENTITIES_FILE = "identities.json";
 const WAKES_FILE = "wake-log.json";
+const PID_FILE = path.join(STATE_DIR, "bridge.pid");
+const LOG_FILE = path.join(STATE_DIR, "bridge.log");
 const MAX_WAKE_LOG = 100;
 const DEFAULT_COALESCE_MS = 3000;
+
+function appendLog(line) {
+  try {
+    ensureStateDir();
+    fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${line}\n`, "utf8");
+  } catch {}
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function forwardWebHandler(handler, origin, req, res) {
+  const controller = new AbortController();
+  res.on("close", () => controller.abort());
+  try {
+    let body;
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      if (chunks.length > 0) body = new Uint8Array(Buffer.concat(chunks));
+    }
+    const headers = new Headers();
+    for (const [k, v] of Object.entries(req.headers)) {
+      if (typeof v === "string") headers.set(k, v);
+      else if (Array.isArray(v)) for (const item of v) headers.append(k, item);
+    }
+    const webReq = new Request(`${origin}${req.url || "/"}`, {
+      method: req.method || "GET",
+      headers,
+      ...(body ? { body } : {}),
+      signal: controller.signal,
+    });
+    const webRes = await handler(webReq);
+    const outHeaders = {};
+    webRes.headers.forEach((value, key) => {
+      outHeaders[key] = value;
+    });
+    res.writeHead(webRes.status, outHeaders);
+    if (webRes.body) {
+      try {
+        for await (const chunk of webRes.body) res.write(chunk);
+      } catch {}
+    }
+    res.end();
+  } catch (err) {
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: err?.message || String(err) });
+    } else {
+      res.end();
+    }
+  }
+}
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
@@ -217,7 +293,7 @@ export class BoardT3BridgeDaemon {
     this.profileToThread.set(profile.toLowerCase(), cleanId);
     this._persistIdentities();
     this._reconcileInboxWatchers();
-    console.error(`[bridge] Assigned permanent identity @${this.board.localHandle}/${profile} -> ${cleanId}`);
+    console.error(`[bridge] Assigned permanent identity ${this.board.mentionForProfile(profile)} -> ${cleanId}`);
     return record;
   }
 
@@ -824,7 +900,7 @@ export class BoardT3BridgeDaemon {
         ok: true,
         identityMode: callerThreadId ? "locked-thread" : "fallback-profile-reserved",
         profile: rec.profile,
-        mention: `@${this.board.localHandle}/${rec.profile}`,
+        mention: this.board.mentionForProfile(rec.profile),
         threadId: rec.threadId,
         ...(rec.authToken && !callerThreadId ? { token: rec.authToken } : {}),
         t3DeliveryMode: this.t3.getStatus().mode,
@@ -870,12 +946,7 @@ export class BoardT3BridgeDaemon {
         if (!toProfile) throw new Error("board_ping requires `to` (target agent profile or @handle)");
         const urgent = Boolean(args.urgent);
         const delivery = args.delivery === "immediate" ? "immediate" : "auto";
-        const handle =
-          toProfile.includes("/") || toProfile.startsWith("@")
-            ? toProfile.startsWith("@")
-              ? toProfile
-              : `@${toProfile}`
-            : `@${this.board.localHandle}/${toProfile}`;
+        const handle = this.board.mentionForProfile(toProfile);
         const bodyText = `${handle} ${String(args.message || "Please check your board inbox.").trim()}`;
         const labels = urgent
           ? {
@@ -966,8 +1037,24 @@ export class BoardT3BridgeDaemon {
   }
 
   async start() {
+    ensureStateDir();
+    if (fs.existsSync(PID_FILE)) {
+      try {
+        const prevPid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+        if (prevPid !== process.pid && isPidAlive(prevPid)) {
+          appendLog(`Bridge already running (pid ${prevPid}); exiting duplicate.`);
+          process.exit(0);
+        }
+      } catch {}
+    }
+    fs.writeFileSync(PID_FILE, String(process.pid), "utf8");
+
     const me = await this.board.verifyLocalOnly();
-    console.error(`[bridge] Verified local-only Board at ${BOARD_URL} as ${me.actor} (@${me.handle})`);
+    const origin = `http://${BRIDGE_HOST}:${BRIDGE_PORT}`;
+    this.inspectorHandler = inspector({ board: this.board.rootBoard, basePath: "/" });
+
+    appendLog(`Verified in-process local Board (${BOARD_DIR}) as ${me.actor} (@${me.handle})`);
+    console.error(`[bridge] In-process local Board (${BOARD_DIR}) ready as ${me.actor} (@${me.handle})`);
 
     this._startGlobalBoardWatcher();
     this._reconcileInboxWatchers();
@@ -975,7 +1062,7 @@ export class BoardT3BridgeDaemon {
 
     this.server = http.createServer(async (req, res) => {
       try {
-        const u = new URL(req.url || "/", `http://${BRIDGE_HOST}:${BRIDGE_PORT}`);
+        const u = new URL(req.url || "/", origin);
         if (req.method === "GET" && u.pathname === "/health") {
           return sendJson(res, 200, { ok: true, ...this.getBridgeStatus() });
         }
@@ -996,7 +1083,11 @@ export class BoardT3BridgeDaemon {
           const result = await this.executeTool(body.name, body.args || {}, String(callerThreadId));
           return sendJson(res, 200, { ok: true, result });
         }
-        sendJson(res, 404, { ok: false, error: "Not found" });
+        if (u.pathname === "/api/board" || u.pathname.startsWith("/api/board/")) {
+          return await forwardWebHandler(this.board.rootBoard.fetch, origin, req, res);
+        }
+        // Serve the built-in Vercel Board Inspector UI at http://127.0.0.1:4100/
+        return await forwardWebHandler(this.inspectorHandler, origin, req, res);
       } catch (err) {
         const status = err?.status && Number.isInteger(err.status) ? err.status : 400;
         sendJson(res, status, {
@@ -1012,14 +1103,38 @@ export class BoardT3BridgeDaemon {
       this.server.once("error", reject);
       this.server.listen(BRIDGE_PORT, BRIDGE_HOST, resolve);
     });
-    console.error(
-      `[bridge] T3 <-> Vercel Board Bridge listening on http://${BRIDGE_HOST}:${BRIDGE_PORT} (T3 delivery: ${this.t3.getStatus().mode})`,
-    );
+    const readyMsg = `Unified Board + Inspector + T3 Bridge listening on ${BRIDGE_URL} (T3 delivery: ${this.t3.getStatus().mode})`;
+    appendLog(readyMsg);
+    console.error(`[bridge] ${readyMsg}`);
+  }
+
+  async stop() {
+    try {
+      if (this.server) this.server.close();
+    } catch {}
+    await this.board.close();
+    try {
+      if (fs.existsSync(PID_FILE) && Number(fs.readFileSync(PID_FILE, "utf8").trim()) === process.pid) {
+        fs.unlinkSync(PID_FILE);
+      }
+    } catch {}
   }
 }
 
 const daemon = new BoardT3BridgeDaemon();
+process.on("uncaughtException", (err) => {
+  appendLog(`Uncaught exception: ${err?.stack || err}`);
+});
+process.on("unhandledRejection", (err) => {
+  appendLog(`Unhandled rejection: ${err?.stack || err}`);
+});
+for (const sig of ["SIGINT", "SIGTERM"]) {
+  process.on(sig, () => {
+    daemon.stop().finally(() => process.exit(0));
+  });
+}
 daemon.start().catch((err) => {
+  appendLog(`Fatal startup error: ${err?.stack || err}`);
   console.error("[bridge] Fatal startup error:", err);
   process.exit(1);
 });

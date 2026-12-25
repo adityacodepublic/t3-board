@@ -4,7 +4,7 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "start": "node src/supervisor.mjs"
+    "start": "node src/bridge-daemon.mjs"
   },
   "devDependencies": {
     "@types/bun": "latest"

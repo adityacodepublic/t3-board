@@ -9,9 +9,11 @@ export function authorOf(message) {
  */
 export function normalizeMentions(text) {
   if (typeof text !== "string" || !text.includes("@[")) return text;
-  return text.replace(/@\[local:user:([^\]+]+)(?:\+([^\]]+))?\]/g, (_, principal, profile) =>
-    profile ? `@${principal}/${profile}` : `@${principal}`,
-  );
+  return text
+    .replace(/@\[board:client:([^\]]+)\]/g, (_, profile) => `@${profile}`)
+    .replace(/@\[local:user:([^\]+]+)(?:\+([^\]]+))?\]/g, (_, principal, profile) =>
+      profile ? `@${principal}/${profile}` : `@${principal}`,
+    );
 }
 
 function cleanLabels(labels, hasTask) {

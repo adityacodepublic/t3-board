@@ -43,15 +43,17 @@ function detectT3McpUrl() {
   return "http://127.0.0.1:3773/mcp";
 }
 
+export const BRIDGE_HOST = "127.0.0.1";
+export const BRIDGE_PORT = Number(
+  process.env.T3_BOARD_PORT || process.env.T3_BOARD_BRIDGE_PORT || 4100,
+);
+export const BRIDGE_URL = `http://${BRIDGE_HOST}:${BRIDGE_PORT}`;
+
 export const BOARD_URL = assertLoopbackUrl(
-  process.env.BOARD_URL || "http://127.0.0.1:4100/api/board",
+  process.env.BOARD_URL || `${BRIDGE_URL}/api/board`,
   "BOARD_URL",
 );
-export const BOARD_PORT = Number(new URL(BOARD_URL).port || 4100);
-
-export const BRIDGE_HOST = "127.0.0.1";
-export const BRIDGE_PORT = Number(process.env.T3_BOARD_BRIDGE_PORT || 4101);
-export const BRIDGE_URL = `http://${BRIDGE_HOST}:${BRIDGE_PORT}`;
+export const BOARD_PORT = Number(new URL(BOARD_URL).port || BRIDGE_PORT);
 
 export const T3_MCP_URL = assertLoopbackUrl(detectT3McpUrl(), "T3_MCP_URL");
 
