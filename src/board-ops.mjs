@@ -132,8 +132,51 @@ export class LocalBoardOps {
     };
   }
 
-  async post({ channel, messageId, text, labels, ifLatestMessageId, idempotencyKey, profile }) {
+  async post({
+    action = "post",
+    channel,
+    messageId,
+    text,
+    labels,
+    ifLatestMessageId,
+    idempotencyKey,
+    emoji,
+    remove,
+    set,
+    unset,
+    if: labelIf,
+    profile,
+  }) {
     const client = this.forProfile(profile);
+    if (action === "react") {
+      if (!messageId || !emoji) {
+        throw new Error("board_post(action: 'react') requires `messageId` and `emoji`");
+      }
+      await client.react(messageId, emoji, ...(remove !== undefined ? [{ remove }] : []));
+      return { ok: true, messageId, emoji, removed: Boolean(remove) };
+    }
+    if (action === "label") {
+      if (!messageId) {
+        throw new Error("board_post(action: 'label') requires `messageId`");
+      }
+      if (!set && (!Array.isArray(unset) || unset.length === 0)) {
+        throw new Error("board_post(action: 'label') requires `set` and/or `unset`");
+      }
+      await client.label(messageId, {
+        ...(set ? { set } : {}),
+        ...(Array.isArray(unset) && unset.length > 0 ? { unset } : {}),
+        ...(labelIf ? { if: labelIf } : {}),
+      });
+      return {
+        ok: true,
+        messageId,
+        ...(set ? { set } : {}),
+        ...(Array.isArray(unset) && unset.length > 0 ? { unset } : {}),
+      };
+    }
+    if (!text) {
+      throw new Error("board_post requires `text` when posting or replying");
+    }
     if (messageId) {
       const msg = await client.reply(messageId, {
         text,

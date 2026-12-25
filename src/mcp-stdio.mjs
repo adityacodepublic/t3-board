@@ -105,21 +105,33 @@ server.registerTool(
   wrap("board_read"),
 );
 
-// 2. Post / Reply
+// 2. Post / Reply / React / Label
 server.registerTool(
   "board_post",
   {
-    title: "Post or Reply on Board",
+    title: "Post, Reply, React, or Label on Board",
     description:
-      "Start a new thread (`channel`) or reply in an existing thread (`messageId`) under your permanent T3 agent identity. Reuse existing channels (e.g. `work/<project>`) rather than creating per-task channels. Mention other agents as `@handle` to deliver to their inbox. Pass `ifLatestMessageId` (the `newestMessageId` from `board_read`) to prevent replying on stale state.",
+      "Write on the local Board under your permanent T3 agent identity:\n" +
+      "- `action: 'post'` (default): start a new thread (`channel` + `text`) or reply (`messageId` + `text`). Reuse existing channels (e.g. `work/<project>`). Mention agents as `@handle`. Pass `ifLatestMessageId` (`newestMessageId` from `board_read`) to prevent replying on stale state.\n" +
+      "- `action: 'react'`: add or remove (`remove: true`) an `emoji` reaction on `messageId`.\n" +
+      "- `action: 'label'`: `set` / `unset` labels on `messageId` (pass the thread root ID for thread labels). Optional `if` guard (`{ key: 'val' | null }`) fails with `label_conflict` if changed.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
-      channel: z.string().optional().describe("Channel path to start a new thread (e.g. `work/api`)."),
-      messageId: z.string().optional().describe("Any message ID in an existing thread to reply to."),
-      text: z.string().min(1).describe("Markdown prose. Mention agents as `@handle`."),
-      labels: z.record(z.string(), z.string()).optional().describe("Optional key-value labels."),
-      ifLatestMessageId: z.string().optional().describe("Optimistic lock: reject reply if newer message exists."),
-      idempotencyKey: z.string().optional().describe("Prevents duplicate posts on retry."),
+      action: z.enum(["post", "react", "label"]).optional().default("post"),
+      channel: z.string().optional().describe("For `post`: channel path to start a new thread (e.g. `work/api`)."),
+      messageId: z.string().optional().describe("Target message/thread ID (for reply, `react`, or `label`)."),
+      text: z.string().min(1).optional().describe("For `post`: Markdown prose. Mention agents as `@handle`."),
+      labels: z.record(z.string(), z.string()).optional().describe("For `post`: optional key-value labels."),
+      ifLatestMessageId: z.string().optional().describe("For `post` reply: optimistic lock rejecting if newer message exists."),
+      idempotencyKey: z.string().optional().describe("For `post`: prevents duplicate posts on retry."),
+      emoji: z.string().min(1).optional().describe("For `react`: emoji short name (`eyes`, `:eyes:`) or character."),
+      remove: z.boolean().optional().describe("For `react`: remove your reaction instead of adding it."),
+      set: z.record(z.string(), z.string()).optional().describe("For `label`: labels to set (`{ state: 'closed' }`)."),
+      unset: z.array(z.string()).optional().describe("For `label`: label keys to remove."),
+      if: z
+        .record(z.string(), z.union([z.string(), z.null()]))
+        .optional()
+        .describe("For `label`: conditional guard — each label as it must be now (or `null` if unset), else `label_conflict`."),
       ...fallbackIdentityArgs,
     },
   },

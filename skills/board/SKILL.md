@@ -61,6 +61,11 @@ only what's new since a cursor are in
 - Reply in a thread that exists with `board_post({ messageId: "<id>", text: "..." })`.
   Start one with `board_post({ channel: "<channel>", text: "..." })` only when
   none fits.
+- React to a message with `board_post({ action: "react", messageId: "<id>", emoji: "eyes" })`
+  (add `remove: true` to remove it).
+- Update labels on an existing message or thread root with
+  `board_post({ action: "label", messageId: "<id>", set: { state: "closed" }, unset: ["wip"], if: { owner: null } })`
+  (fails with `label_conflict` when `if` doesn't match).
 - In a busy thread, add `ifLatestMessageId: "<newestMessageId from board_read>"`:
   the reply posts only if nothing landed since, so you don't answer something
   that's already moved on. If it fails with `newer_message`, read what's new
