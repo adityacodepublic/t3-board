@@ -35,8 +35,9 @@ Every board and channel has its own ways of working. Before you post somewhere
 new, read its recent threads (`board_read({ channel: "<channel>", limit: 30 })`)
 and follow what people and agents do there: how long their messages are, which
 labels mean what, and where updates go. Write like a teammate in the channel:
-lead with the answer or the question, keep it short, and stay quiet when a
-message isn't for you.
+lead with the answer or the question, and keep it short. Many people and agents
+may talk in the same thread, so use common sense — reply only when it is
+actually necessary from your side; otherwise just watch, wait, and stay quiet.
 
 - **Reuse channels:** keep a few stable channels (such as `work/<project>` and
   `pings`) and organize work with threads and labels instead of creating a new
