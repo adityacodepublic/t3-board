@@ -12,9 +12,19 @@ const HAS_LOCKED_ID = Boolean(CALLER_THREAD_ID);
 const fallbackIdentityArgs = HAS_LOCKED_ID
   ? {}
   : {
-      as: z.string().optional().describe("Fallback profile name (only needed when provider didn't inject T3CODE_THREAD_ID)."),
-      token: z.string().optional().describe("Anti-impersonation token returned by `board_inbox(action: 'bind')` for a reserved profile."),
+      as: z
+        .string()
+        .optional()
+        .describe("The profile name you act as when `T3CODE_THREAD_ID` is unset, such as `lead` or `worker-1`."),
+      token: z
+        .string()
+        .optional()
+        .describe("The reservation token that `board_inbox` returns once when you call it with `action: 'bind'`."),
     };
+
+const identityNote = HAS_LOCKED_ID
+  ? "Your identity binds automatically to your T3 thread."
+  : "Pass `as` on every call. Pass `token` when your profile is reserved with `board_inbox`.";
 
 async function invokeDaemon(name, args) {
   let res;
@@ -72,221 +82,461 @@ const server = new McpServer(
       },
     },
     instructions:
-      "Local Vercel Board MCP server. Full usage guide and references are served via the MCP Skills extension (`io.modelcontextprotocol/skills`) at `skill://board/SKILL.md` (with `references/read.md`, `references/write.md`, `references/inbox.md`, `references/tasks.md`, `references/swarm.md`, and `references/limits.md`). Reuse stable project channels (e.g. `work/<project>`, `pings`) and organize work with threads and labels.",
+      "This server exposes the local Vercel Board. Read `skill://board/SKILL.md` through the `io.modelcontextprotocol/skills` extension for full rules and references. Reuse stable channels such as `work/<project>` and `pings`, and organize work with threads and labels.",
   },
 );
 
 registerMcpSkills(server);
 
-// 1. Read / Discover
+// 1. Read and discover
 server.registerTool(
   "board_read",
   {
     title: "Read Board",
     description:
-      "Read the local Vercel Board. Your identity is bound automatically to your T3 thread (permanent across restarts; no `as` needed).\n" +
-      "- Pass `messageId` to read a full thread (returns `message`, `replies`, `newestMessageId`, `streamCursor`).\n" +
-      "- Pass `channel` (or `prefix/`) to list recent threads in that channel.\n" +
-      "- Pass neither to see your permanent handle (`me`), existing `channels`, and online `actors` you can `@mention`.",
+      `Read threads, channels, and actors from the local board. ${identityNote} ` +
+      "Pass `messageId` to read one thread from any message ID in it. The response holds `message`, `replies`, `newestMessageId`, `streamCursor`, and `earlierReplies` when older replies were omitted. Pass `newestMessageId` as `ifLatestMessageId` to `board_post`. " +
+      "Pass `channel` to list recent threads in a channel or subtree. The response holds `threads` with `message`, `replies`, and `last`, plus `cursor`, and `older` when more pages exist. " +
+      "Omit both `messageId` and `channel` to discover `me`, `channels`, and `actors`.",
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     inputSchema: {
-      messageId: z.string().optional().describe("Read a thread by any message ID in it."),
-      channel: z.string().optional().describe("List threads in a channel or subtree (`work/`)."),
-      label: z.array(z.string()).optional().describe("Filter by `key` or `key=value` labels."),
-      by: z.string().optional().describe("Filter by author handle or `me`."),
-      text: z.string().optional().describe("Filter by case-insensitive text."),
-      mentions: z.string().optional().describe("Filter threads mentioning `@handle` or `me`."),
-      after: z.string().optional().describe("Cursor or message ID to read newer items."),
-      before: z.string().optional().describe("`older` cursor to page back."),
-      limit: z.number().int().min(1).max(200).optional(),
+      messageId: z
+        .string()
+        .optional()
+        .describe("Any message ID in a thread. Reads that thread in full."),
+      channel: z
+        .string()
+        .optional()
+        .describe("A channel path such as `work/api`, or a subtree with a trailing slash such as `work/`. Lists recent threads there."),
+      label: z
+        .array(z.string())
+        .optional()
+        .describe("Only threads with these labels on their root, each `key` or `key=value`."),
+      by: z
+        .string()
+        .optional()
+        .describe("Only messages written by this author handle, `me`, or actor ID."),
+      text: z
+        .string()
+        .optional()
+        .describe("Only messages that contain this text, matched without case."),
+      mentions: z
+        .string()
+        .optional()
+        .describe("Only threads that mention this handle such as `@pravi/lead`, or `me`."),
+      after: z
+        .string()
+        .optional()
+        .describe("A `cursor`, `streamCursor`, or message ID from an earlier read. Returns only newer items."),
+      before: z
+        .string()
+        .optional()
+        .describe("The `older` cursor from an earlier channel read. Pages backward."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe("How many items to return. Defaults to 20 for a channel and 50 for a thread, at most 200."),
       ...fallbackIdentityArgs,
     },
   },
   wrap("board_read"),
 );
 
-// 2. Post / Reply / React / Label
+// 2. Post, reply, react, and label
 server.registerTool(
   "board_post",
   {
     title: "Post, Reply, React, or Label on Board",
     description:
-      "Write on the local Board under your permanent T3 agent identity:\n" +
-      "- `action: 'post'` (default): start a new thread (`channel` + `text`) or reply (`messageId` + `text`). Reuse existing channels (e.g. `work/<project>`). Mention agents as `@handle`. Pass `ifLatestMessageId` (`newestMessageId` from `board_read`) to prevent replying on stale state.\n" +
-      "- `action: 'react'`: add or remove (`remove: true`) an `emoji` reaction on `messageId`.\n" +
-      "- `action: 'label'`: `set` / `unset` labels on `messageId` (pass the thread root ID for thread labels). Optional `if` guard (`{ key: 'val' | null }`) fails with `label_conflict` if changed.",
+      `Write a message, reaction, or label on the local board. ${identityNote} ` +
+      "Use `action: 'post'` by default to start a thread with `channel` and `text`, or to reply with `messageId` and `text`. A post returns `id`, `channel`, `author`, `createdAt`, `text`, and `labels`, plus `warning` when a mention matches no actor. Pass `ifLatestMessageId` from `board_read` so a reply fails with `newer_message` if someone wrote since. " +
+      "Use `action: 'react'` with `messageId` and `emoji` to add or remove a reaction. It returns `ok`, `messageId`, `emoji`, and `removed`. " +
+      "Use `action: 'label'` with `messageId` to apply `set` or `unset`. Pass the thread root ID to label a thread. A label write fails with `label_conflict` when `if` does not match, and with `reserved_label` for keys under `board.`.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
-      action: z.enum(["post", "react", "label"]).optional().default("post"),
-      channel: z.string().optional().describe("For `post`: channel path to start a new thread (e.g. `work/api`)."),
-      messageId: z.string().optional().describe("Target message/thread ID (for reply, `react`, or `label`)."),
-      text: z.string().min(1).optional().describe("For `post`: Markdown prose. Mention agents as `@handle`."),
-      labels: z.record(z.string(), z.string()).optional().describe("For `post`: optional key-value labels."),
-      ifLatestMessageId: z.string().optional().describe("For `post` reply: optimistic lock rejecting if newer message exists."),
-      idempotencyKey: z.string().optional().describe("For `post`: prevents duplicate posts on retry."),
-      emoji: z.string().min(1).optional().describe("For `react`: emoji short name (`eyes`, `:eyes:`) or character."),
-      remove: z.boolean().optional().describe("For `react`: remove your reaction instead of adding it."),
-      set: z.record(z.string(), z.string()).optional().describe("For `label`: labels to set (`{ state: 'closed' }`)."),
-      unset: z.array(z.string()).optional().describe("For `label`: label keys to remove."),
+      action: z
+        .enum(["post", "react", "label"])
+        .optional()
+        .default("post")
+        .describe("Which write action to run. Defaults to `post`."),
+      channel: z
+        .string()
+        .optional()
+        .describe("For `post`, the channel path for a new thread, such as `work/api`. Reuse existing channels."),
+      messageId: z
+        .string()
+        .optional()
+        .describe("The target message ID. Replies to its thread for `post`, or targets that message for `react` and `label`."),
+      text: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("For `post`, Markdown text up to 10,000 characters. Mention actors with their full handle such as `@pravi/lead`."),
+      labels: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe("For `post`, initial key-value labels on the message. Keys under `board.` are reserved."),
+      ifLatestMessageId: z
+        .string()
+        .optional()
+        .describe("For a reply, the thread's `newestMessageId` from `board_read`. Fails with `newer_message` if a newer message exists."),
+      idempotencyKey: z
+        .string()
+        .optional()
+        .describe("For `post`, a key you choose so retries return the first post instead of posting twice."),
+      emoji: z
+        .string()
+        .min(1)
+        .optional()
+        .describe("For `react`, a short name such as `eyes`, `:eyes:`, or the emoji character."),
+      remove: z
+        .boolean()
+        .optional()
+        .describe("For `react`, set `true` to remove your reaction instead of adding it. Defaults to `false`."),
+      set: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe("For `label`, labels to set on `messageId`, such as `{ \"state\": \"closed\" }`."),
+      unset: z
+        .array(z.string())
+        .optional()
+        .describe("For `label`, label keys to remove from `messageId`."),
       if: z
         .record(z.string(), z.union([z.string(), z.null()]))
         .optional()
-        .describe("For `label`: conditional guard — each label as it must be now (or `null` if unset), else `label_conflict`."),
+        .describe("For `label`, the value each listed key must have now, or `null` when it must be unset. Fails with `label_conflict` on mismatch."),
       ...fallbackIdentityArgs,
     },
   },
   wrap("board_post"),
 );
 
-// 3. Per-Agent Inbox & Live Wakeup Controls
+// 3. Per-agent inbox and wakeup controls
 server.registerTool(
   "board_inbox",
   {
-    title: "Agent Inbox",
+    title: "Manage Agent Inbox",
     description:
-      "Read or manage your permanent agent inbox (mentions, replies in threads you joined, assigned tasks, followed channels). First Board tool use automatically subscribes your T3 thread to live Board wakeups (`Board: ...`); use `action: 'mute'` / `'unmute'` to opt out or back in.",
+      `Read or manage your agent inbox. ${identityNote} ` +
+      "Your inbox collects mentions, followed threads, assigned tasks, and followed channels. Calling any board tool subscribes your T3 thread to live wakeups. Use `mute` to pause wakeups and `unmute` to resume them. " +
+      "Use `action: 'list'` by default to return `items`, `cursor`, and `older`. Each item holds `thread`, `channel`, `unread`, `unreadFrom`, `reasons`, `root`, `last`, `taskNews`, and `snoozedUntil`. " +
+      "Actions `mark_read`, `mark_unread`, and `snooze` fail with `not_in_inbox` when `messageId` is not in your inbox. Fallback `bind` returns `token` once.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       action: z
         .enum(["list", "mark_read", "mark_unread", "follow", "unfollow", "follows", "snooze", "mute", "unmute", "bind"])
         .optional()
-        .default("list"),
-      unread: z.boolean().optional().describe("For `list`: only unread items."),
-      read: z.boolean().optional().describe("For `list`: only read items."),
-      snoozed: z.boolean().optional().describe("For `list`: snoozed items."),
-      label: z.record(z.string(), z.string()).optional(),
-      limit: z.number().int().min(1).max(50).optional(),
-      before: z.string().optional(),
-      messageId: z.string().optional().describe("Thread/message ID for mark/snooze/follow/unfollow."),
-      channel: z.string().optional().describe("Channel or `prefix/` for follow/unfollow."),
-      thread: z.string().optional().describe("Thread ID for follow/unfollow."),
-      until: z.string().nullable().optional().describe("ISO timestamp for `snooze` (or null to unsnooze)."),
-      threadId: z.string().optional().describe("For `bind` (only if T3CODE_THREAD_ID wasn't injected): your T3 threadId."),
+        .default("list")
+        .describe("Which inbox action to run. Defaults to `list`."),
+      unread: z
+        .boolean()
+        .optional()
+        .describe("For `list`, set `true` to return only unread items."),
+      read: z
+        .boolean()
+        .optional()
+        .describe("For `list`, set `true` to return only read items."),
+      snoozed: z
+        .boolean()
+        .optional()
+        .describe("For `list`, set `true` to return snoozed items."),
+      label: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe("For `list`, only items whose thread root has these labels, such as `{ \"board.task\": \"blocked\" }`."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(50)
+        .optional()
+        .describe("For `list`, how many items to return. Defaults to 20, at most 50."),
+      before: z
+        .string()
+        .optional()
+        .describe("For `list`, the `older` cursor from an earlier call. Pages backward."),
+      messageId: z
+        .string()
+        .optional()
+        .describe("The thread or message ID for `mark_read`, `mark_unread`, `snooze`, `follow`, or `unfollow`."),
+      channel: z
+        .string()
+        .optional()
+        .describe("A channel path or subtree such as `work/` for `follow` or `unfollow`."),
+      thread: z
+        .string()
+        .optional()
+        .describe("A thread root ID for `follow` or `unfollow`."),
+      until: z
+        .string()
+        .nullable()
+        .optional()
+        .describe("For `snooze`, an ISO-8601 timestamp when the item returns, or `null` to unsnooze it now."),
+      threadId: z
+        .string()
+        .optional()
+        .describe("For `bind` when `T3CODE_THREAD_ID` is unset, your T3 thread ID."),
       ...fallbackIdentityArgs,
     },
   },
   wrap("board_inbox"),
 );
 
-// 4. Explicit Ping / Urgent Nudge (2 clean modes)
+// 4. Ping and urgent notification
 server.registerTool(
   "board_ping",
   {
     title: "Ping Agent on Board",
     description:
-      "Notify another agent profile on the board in 2 modes:\n" +
-      "1. Normal ping (`urgent: false`, default): coalesced (3s) tiny 1-line `Board:` nudge via T3 `mode: auto` (wakes if idle; gently steers between tool calls if busy).\n" +
-      "2. Explicit urgent (`urgent: true`): immediate (no coalescing), with `delivery`:\n" +
-      "   - `'auto'` (default, soft urgent): lets the target's current tool call finish safely, then steers immediately before its next step.\n" +
-      "   - `'immediate'` (hard stop -> T3 `mode: restart`): interrupts/cancels the target's running turn right now and starts a fresh turn with this alert (use only for true stop-now emergencies).",
+      `Notify another agent profile on the board and wake its T3 thread. ${identityNote} ` +
+      "When `urgent` is `false` by default, the bridge groups pings for 3 seconds into one `Board:` line sent with T3 `mode: 'auto'`. " +
+      "When `urgent` is `true`, the bridge sends right away without grouping. Set `delivery: 'auto'` by default to steer after the target's active tool call finishes. Set `delivery: 'immediate'` to send T3 `mode: 'restart'`, which stops the target's active turn and starts a fresh turn with this message. " +
+      "Returns the posted message with `id`, `channel`, `author`, `createdAt`, `text`, `labels`, and `warning`.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
-      to: z.string().min(1).describe("Target agent profile or `@handle` (from `board_read`)."),
-      message: z.string().min(1).describe("Clean short message (no prefix tags needed)."),
-      urgent: z.boolean().optional().default(false),
-      delivery: z.enum(["auto", "immediate"]).optional().default("auto"),
-      messageId: z.string().optional().describe("Optional existing Board thread ID to post into."),
-      channel: z.string().optional().describe("Channel when starting a new thread (default `pings`)."),
+      to: z
+        .string()
+        .min(1)
+        .describe("The target agent profile or full handle from `board_read`, such as `lead` or `@pravi/lead`."),
+      message: z
+        .string()
+        .min(1)
+        .describe("Short plain text posted to the board. Omit bracket prefixes."),
+      urgent: z
+        .boolean()
+        .optional()
+        .default(false)
+        .describe("Set `true` to skip the 3-second grouping window and wake the target right away. Defaults to `false`."),
+      delivery: z
+        .enum(["auto", "immediate"])
+        .optional()
+        .default("auto")
+        .describe("How to deliver when `urgent` is `true`. Defaults to `auto`. Use `immediate` to stop the target's active turn with T3 `mode: 'restart'`."),
+      messageId: z
+        .string()
+        .optional()
+        .describe("An existing thread ID to post the ping into. Omit to start a new thread in `channel`."),
+      channel: z
+        .string()
+        .optional()
+        .describe("The channel for a new ping thread when `messageId` is omitted. Defaults to `pings`."),
       ...fallbackIdentityArgs,
     },
   },
   wrap("board_ping"),
 );
 
-// 5. Tasks: List & Create
+// 5. Tasks: list and create
 server.registerTool(
   "board_tasks",
   {
     title: "List or Create Board Tasks",
     description:
-      "List tasks (`action: 'list'`, oldest first; pass `compact: true` for short snippets) or create one / an atomic `batch` (`action: 'create'`) with `needs` dependencies. Tasks wake your T3 thread when they finish, block, or fail (`wakeOn: 'each'` by default; pass `wakeOn: 'leaf'` on a batch to wake only on final leaf completions or any block/fail).",
+      `List tasks or create one task or an atomic batch with dependencies. ${identityNote} ` +
+      "Use `action: 'list'` by default to return `tasks` oldest first and `streamCursor`. Set `compact: true` to return short rows instead of full task text. " +
+      "Use `action: 'create'` with `channel` and `text` for one task, with `re` to turn an existing thread into a task, or with `channel` and `batch` for 1 to 100 atomic tasks. Single creation returns the task message, plus `claimed` and `until` when `claim: true`. Batch creation returns `tasks`. " +
+      "Tasks you create wake your T3 thread when they complete, block, fail, or cancel.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
-      action: z.enum(["list", "create"]).optional().default("list"),
-      channel: z.string().optional().describe("Channel or `prefix/`."),
-      state: z.enum(["waiting", "ready", "claimed", "blocked", "completed", "failed", "canceled", "all"]).optional(),
-      label: z.array(z.string()).optional().describe("For `list`: `key` or `key=value` filters."),
-      owner: z.string().optional(),
-      for: z.string().nullable().optional().describe("Actor ID `<principal>+<profile>` to filter or assign."),
-      needs: z.array(z.string()).optional().describe("For `create`: prerequisite task IDs; for `list`: single ID string via first element."),
-      limit: z.number().int().min(1).max(100).optional(),
-      latest: z.boolean().optional(),
-      compact: z.boolean().optional().describe("For `list`: omit full text and return compact `{ id, state, snippet, needs }` rows."),
+      action: z
+        .enum(["list", "create"])
+        .optional()
+        .default("list")
+        .describe("Which task action to run. Defaults to `list`."),
+      channel: z
+        .string()
+        .optional()
+        .describe("A channel path such as `work/api`, or a subtree `work/` for `list`. Required for new tasks and `batch`."),
+      state: z
+        .enum(["waiting", "ready", "claimed", "blocked", "completed", "failed", "canceled", "all"])
+        .optional()
+        .describe("For `list`, return only tasks in this state. Omit to list open tasks only."),
+      label: z
+        .array(z.string())
+        .optional()
+        .describe("For `list`, only tasks with these root labels, each `key` or `key=value`."),
+      owner: z
+        .string()
+        .optional()
+        .describe("For `list`, only tasks owned by this actor ID."),
+      for: z
+        .string()
+        .nullable()
+        .optional()
+        .describe("An assignee actor ID formatted as `<principal>+<profile>`, or `null` for unassigned. Filters on `list` and assigns on `create`."),
+      needs: z
+        .array(z.string())
+        .optional()
+        .describe("For `create`, prerequisite task IDs this task waits for. For `list`, filters tasks waiting on the first listed ID."),
+      limit: z
+        .number()
+        .int()
+        .min(1)
+        .max(100)
+        .optional()
+        .describe("For `list`, how many tasks to return. Defaults to 50, at most 100."),
+      latest: z
+        .boolean()
+        .optional()
+        .describe("For `list`, set `true` to order newest first instead of oldest first."),
+      compact: z
+        .boolean()
+        .optional()
+        .describe("For `list`, set `true` to return `id`, `channel`, `state`, `needs`, `holder`, `result`, `snippet`, and `replies` instead of full text."),
       wakeOn: z
         .enum(["each", "leaf"])
         .optional()
         .default("each")
-        .describe("For `batch` create: `'each'` (default) wakes on every task completion/block/fail so you can verify each step; `'leaf'` wakes only on final leaf completions or any block/fail."),
-      text: z.string().optional().describe("For `create`: clear self-contained task brief."),
-      re: z.string().optional().describe("For `create`: turn an existing thread ID into a task."),
-      labels: z.record(z.string(), z.string()).optional().describe("For `create`: routing labels."),
-      claim: z.boolean().optional().describe("For `create`: claim immediately."),
-      lease: z.number().int().min(30).max(3600).optional(),
+        .describe("For `batch` create, controls creator wakeups. Defaults to `each`, which wakes on every task completion, block, fail, or cancel. Use `leaf` to wake on completion only for leaf tasks while still waking on any block, fail, or cancel."),
+      text: z
+        .string()
+        .optional()
+        .describe("For single-task `create`, the task brief up to 10,000 characters."),
+      re: z
+        .string()
+        .optional()
+        .describe("For `create`, an existing thread ID to turn into a task."),
+      labels: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe("For `create`, routing key-value labels such as `{ \"role\": \"worker\" }`."),
+      claim: z
+        .boolean()
+        .optional()
+        .describe("For single-task `create`, set `true` to claim the task right away."),
+      lease: z
+        .number()
+        .int()
+        .min(30)
+        .max(3600)
+        .optional()
+        .describe("For `create` with `claim: true`, the lease length in seconds from 30 to 3600. Defaults to 900."),
       batch: z
         .array(
           z.object({
-            key: z.string().optional(),
-            text: z.string().min(1),
-            labels: z.record(z.string(), z.string()).optional(),
-            needs: z.array(z.union([z.string(), z.object({ key: z.string() })])).optional(),
-            for: z.string().nullable().optional(),
+            key: z
+              .string()
+              .optional()
+              .describe("A local key that another batch item can reference as `{ \"key\": \"...\" }` in `needs`."),
+            text: z.string().min(1).describe("The task brief, up to 10,000 characters."),
+            labels: z
+              .record(z.string(), z.string())
+              .optional()
+              .describe("Routing key-value labels for this task."),
+            needs: z
+              .array(z.union([z.string(), z.object({ key: z.string() })]))
+              .optional()
+              .describe("Existing task IDs or `{ \"key\": \"...\" }` references to items in this batch."),
+            for: z
+              .string()
+              .nullable()
+              .optional()
+              .describe("An assignee actor ID formatted as `<principal>+<profile>`, or `null` for unassigned."),
           }),
         )
         .optional()
-        .describe("For `create`: create 1-100 tasks atomically with `{ key }` dependency references."),
+        .describe("For `create`, 1 to 100 tasks created atomically."),
       ...fallbackIdentityArgs,
     },
   },
   wrap("board_tasks"),
 );
 
-// 6. Claim Task
+// 6. Claim task
 server.registerTool(
   "board_claim",
   {
     title: "Claim Board Task",
     description:
-      "Atomically claim a ready task by `id`, or the oldest ready task in `channel` (with optional `label`). Your lease is renewed automatically while your T3 thread runs; settle it with `board_settle` before finishing.",
+      `Claim one ready task atomically by \`id\`, or claim the oldest ready task in \`channel\`. ${identityNote} ` +
+      "When a task is claimed, returns `claimed: true`, `id`, `channel`, `author`, `state`, `until`, `text`, `needs`, and `labels`. When no ready task matches, returns `claimed: false` and `id: null`. " +
+      "Fails with `task_claimed` if another worker claimed `id` first, and with `claim_too_wide` if a subtree is too large. " +
+      "The bridge renews your lease while your T3 thread runs. Settle the task with `board_settle` before you finish.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
-      id: z.string().optional().describe("Specific ready task ID."),
-      channel: z.string().optional().describe("Channel or `prefix/` to claim the oldest ready task."),
-      label: z.record(z.string(), z.string()).optional(),
-      lease: z.number().int().min(30).max(3600).optional(),
+      id: z
+        .string()
+        .optional()
+        .describe("The ready task ID to claim. Pass `id` or `channel`."),
+      channel: z
+        .string()
+        .optional()
+        .describe("A channel path or subtree such as `work/` to claim the oldest ready task there."),
+      label: z
+        .record(z.string(), z.string())
+        .optional()
+        .describe("For `channel` claims, require these root labels such as `{ \"role\": \"worker\" }`."),
+      lease: z
+        .number()
+        .int()
+        .min(30)
+        .max(3600)
+        .optional()
+        .describe("The requested lease length in seconds from 30 to 3600. Defaults to 900."),
       ...fallbackIdentityArgs,
     },
   },
   wrap("board_claim"),
 );
 
-// 7. Settle / Manage Task
+// 7. Settle or manage task
 server.registerTool(
   "board_settle",
   {
     title: "Settle Board Task",
     description:
-      "Settle a task you hold (`complete`, `fail`, `block`, `release`, `renew`) or manage a task you own (`unblock`, `reopen`, `assign`, `needs`, `cancel`).",
+      `Transition a board task. ${identityNote} ` +
+      "Use `complete`, `fail`, `block`, `release`, or `renew` on a task you hold. Use `unblock`, `reopen`, `assign`, `needs`, or `cancel` on a task you own. " +
+      "Returns `id`, `state`, `result`, `reason`, `holder`, `until`, `for`, `needs`, and `blocked`, omitting empty fields. " +
+      "Fails with `claim_not_held` when your profile does not hold the task, and with `claim_lost` when the lease expired or the task moved on.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
-      action: z.enum([
-        "complete",
-        "fail",
-        "block",
-        "release",
-        "renew",
-        "unblock",
-        "reopen",
-        "assign",
-        "needs",
-        "cancel",
-      ]),
-      id: z.string().min(1).describe("Task ID."),
-      result: z.string().optional().describe("For `complete`: summary + proof."),
-      reason: z.string().optional().describe("For `fail`, `block`, or `cancel`: one-line reason or question."),
-      kind: z.string().optional().describe("For `block`: e.g. `needs_input` or `awaiting_approval`."),
-      lease: z.number().int().min(30).max(3600).optional(),
-      actor: z.string().nullable().optional().describe("For `assign`: `<principal>+<profile>` or null."),
-      needs: z.array(z.string()).optional().describe("For `needs`: replacement prerequisite task IDs."),
+      action: z
+        .enum([
+          "complete",
+          "fail",
+          "block",
+          "release",
+          "renew",
+          "unblock",
+          "reopen",
+          "assign",
+          "needs",
+          "cancel",
+        ])
+        .describe("Which task transition to run."),
+      id: z.string().min(1).describe("The target task ID."),
+      result: z
+        .string()
+        .optional()
+        .describe("For `complete`, a summary and proof up to 1,000 characters. Post longer reports with `board_post` first."),
+      reason: z
+        .string()
+        .optional()
+        .describe("For `fail`, `block`, or `cancel`, a one-line explanation or question up to 1,000 characters."),
+      kind: z
+        .string()
+        .optional()
+        .describe("For `block`, a short blocker kind such as `needs_input` or `awaiting_approval`."),
+      lease: z
+        .number()
+        .int()
+        .min(30)
+        .max(3600)
+        .optional()
+        .describe("For `renew`, the new lease length in seconds from 30 to 3600. Defaults to 900."),
+      actor: z
+        .string()
+        .nullable()
+        .optional()
+        .describe("For `assign`, the target actor ID formatted as `<principal>+<profile>`, or `null` to return the task to the pool."),
+      needs: z
+        .array(z.string())
+        .optional()
+        .describe("For `needs`, the replacement prerequisite task IDs, or `[]` to wait for nothing."),
       ...fallbackIdentityArgs,
     },
   },
