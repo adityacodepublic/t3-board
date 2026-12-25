@@ -754,11 +754,13 @@ export class BoardT3BridgeDaemon {
 
       let shouldDelete = false;
       // Check live T3 thread status when OAuth MCP client is available.
+      // Note: Do NOT prune on `t.settled === true` — T3 auto-settles subagent threads right after each turn
+      // even while they are actively listening on the Board! Only prune deleted or archived threads immediately.
       if (this.t3.getStatus().oauthConnected) {
         try {
           const info = await this.t3.callMcpTool("t3_thread_read", { threadId: tid, limit: 1 });
           const t = info?.thread;
-          if (!t || t.archived === true || t.settled === true) {
+          if (!t || t.archived === true) {
             shouldDelete = true;
           }
         } catch (err) {
