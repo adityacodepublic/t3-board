@@ -3,6 +3,9 @@
   "module": "index.ts",
   "type": "module",
   "private": true,
+  "scripts": {
+    "start": "node src/supervisor.mjs"
+  },
   "devDependencies": {
     "@types/bun": "latest"
   },

@@ -5,12 +5,15 @@ import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
+  BRIDGE_URL,
   T3_CLI_PATH,
   T3_MCP_URL,
   assertLoopbackUrl,
   readJsonFile,
   writeJsonFile,
 } from "./config.mjs";
+
+const EXPIRING_SOON_MS = 3 * 24 * 60 * 60 * 1000; // 3 days
 
 const execFileAsync = promisify(execFile);
 const OAUTH_FILE = "t3-oauth.json";
@@ -35,13 +38,35 @@ export class LocalT3Client {
 
   getStatus() {
     const hasToken = Boolean(this.auth?.accessToken);
-    const expired =
-      this.auth?.expiresAt && Date.now() >= Date.parse(this.auth.expiresAt) - 60_000;
+    const expiresMs = this.auth?.expiresAt ? Date.parse(this.auth.expiresAt) : null;
+    const remainingMs = Number.isFinite(expiresMs) ? expiresMs - Date.now() : null;
+    const expired = remainingMs !== null && remainingMs <= 60_000;
+    const expiringSoon =
+      hasToken && !expired && remainingMs !== null && remainingMs <= EXPIRING_SOON_MS;
+    const expiresInDays =
+      remainingMs !== null ? Math.max(0, Math.round((remainingMs / 86_400_000) * 10) / 10) : null;
+
+    let authStatus = "valid";
+    let authWarning = null;
+    if (!hasToken) {
+      authStatus = "unauthenticated";
+      authWarning = `Local T3 OAuth is not connected (running in cli-fallback without live mid-turn steering). Help the user log in locally by calling POST ${BRIDGE_URL}/api/t3/auth/start and opening the returned authorizeUrl in their browser.`;
+    } else if (expired) {
+      authStatus = "expired";
+      authWarning = `Local T3 OAuth token expired on ${this.auth.expiresAt} (running in cli-fallback). Help the user re-authorize locally by calling POST ${BRIDGE_URL}/api/t3/auth/start and opening the returned authorizeUrl in their browser.`;
+    } else if (expiringSoon) {
+      authStatus = "expiring_soon";
+      authWarning = `Local T3 OAuth token expires in ${expiresInDays} day(s) (${this.auth.expiresAt}). Remind the user to re-authorize soon via POST ${BRIDGE_URL}/api/t3/auth/start and opening the returned authorizeUrl.`;
+    }
+
     return {
       mcpUrl: this.mcpUrl,
       mode: hasToken && !expired ? "mcp-auto-steer" : "cli-fallback",
       oauthConnected: hasToken && !expired,
+      authStatus,
       oauthExpiresAt: this.auth?.expiresAt ?? null,
+      expiresInDays,
+      authWarning,
       eventStreamStatus: this.eventStatus,
       pendingOAuthUrl: this.pendingOAuth?.authorizeUrl ?? null,
     };

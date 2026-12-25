@@ -1,12 +1,99 @@
+import { execFile, spawn } from "node:child_process";
+import path from "node:path";
+import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { BRIDGE_URL } from "./config.mjs";
+import { BRIDGE_URL, ROOT_DIR } from "./config.mjs";
 import { registerMcpSkills, SKILLS_EXTENSION_ID } from "./mcp-skills.mjs";
+
+const execFileAsync = promisify(execFile);
+const WINDOWS_TASK_NAME = "T3BoardBridge";
 
 // Injected automatically per thread by T3 Code's CommandRelay (zero spoofing, zero manual identity).
 const CALLER_THREAD_ID = String(process.env.T3CODE_THREAD_ID || "").trim();
 const HAS_LOCKED_ID = Boolean(CALLER_THREAD_ID);
+
+let startingBridgePromise = null;
+
+async function isBridgeHealthy() {
+  try {
+    const res = await fetch(`${BRIDGE_URL}/health`, { signal: AbortSignal.timeout(1000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+async function launchSupervisorOutsideJob() {
+  const supervisorPath = path.join(ROOT_DIR, "src", "supervisor.mjs");
+  if (process.platform === "win32") {
+    const vbsPath = path.join(ROOT_DIR, "src", "launch-hidden.vbs");
+    // Launch via Windows Task Scheduler so the supervisor runs outside T3 Code's Windows Kill Job Object.
+    try {
+      let exists = false;
+      try {
+        await execFileAsync("schtasks.exe", ["/Query", "/TN", WINDOWS_TASK_NAME], {
+          windowsHide: true,
+          timeout: 4000,
+        });
+        exists = true;
+      } catch {}
+      if (!exists) {
+        await execFileAsync(
+          "schtasks.exe",
+          [
+            "/Create",
+            "/TN",
+            WINDOWS_TASK_NAME,
+            "/SC",
+            "ONCE",
+            "/SD",
+            "01/01/2099",
+            "/ST",
+            "00:00",
+            "/TR",
+            `wscript.exe "${vbsPath}"`,
+            "/F",
+          ],
+          { windowsHide: true, timeout: 6000 },
+        );
+      }
+      await execFileAsync("schtasks.exe", ["/Run", "/TN", WINDOWS_TASK_NAME], {
+        windowsHide: true,
+        timeout: 4000,
+      });
+      return;
+    } catch {}
+  }
+
+  // Non-Windows (or fallback if Task Scheduler is unavailable).
+  const child = spawn(process.execPath, [supervisorPath], {
+    cwd: ROOT_DIR,
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
+  });
+  child.unref();
+}
+
+async function ensureBridgeRunning() {
+  if (await isBridgeHealthy()) return true;
+  if (!startingBridgePromise) {
+    startingBridgePromise = (async () => {
+      await launchSupervisorOutsideJob();
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        if (await isBridgeHealthy()) return true;
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      return false;
+    })().finally(() => {
+      startingBridgePromise = null;
+    });
+  }
+  return startingBridgePromise;
+}
 
 // Only expose fallback identity args (`as`/`token`) when the provider didn't inject T3CODE_THREAD_ID!
 const fallbackIdentityArgs = HAS_LOCKED_ID
@@ -26,21 +113,30 @@ const identityNote = HAS_LOCKED_ID
   ? "Your identity binds automatically to your T3 thread."
   : "Pass `as` on every call. Pass `token` when your profile is reserved with `board_inbox`.";
 
+async function postToolToDaemon(name, args) {
+  return fetch(`${BRIDGE_URL}/api/tool`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(CALLER_THREAD_ID ? { "x-t3-thread-id": CALLER_THREAD_ID } : {}),
+    },
+    body: JSON.stringify({ name, args }),
+  });
+}
+
 async function invokeDaemon(name, args) {
   let res;
   try {
-    res = await fetch(`${BRIDGE_URL}/api/tool`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        ...(CALLER_THREAD_ID ? { "x-t3-thread-id": CALLER_THREAD_ID } : {}),
-      },
-      body: JSON.stringify({ name, args }),
-    });
+    res = await postToolToDaemon(name, args);
   } catch (err) {
-    throw new Error(
-      `Local T3-Board Bridge Daemon is not reachable at ${BRIDGE_URL}. Start it with: node src/bridge-daemon.mjs (cause: ${err?.message || err})`,
-    );
+    // Lazy self-bootstrapping: if the local stack isn't running yet, start it automatically outside T3's job object.
+    const started = await ensureBridgeRunning();
+    if (!started) {
+      throw new Error(
+        `Local T3-Board Bridge Daemon could not auto-start at ${BRIDGE_URL}. Start it manually with: node src/supervisor.mjs (cause: ${err?.message || err})`,
+      );
+    }
+    res = await postToolToDaemon(name, args);
   }
   const data = await res.json();
   if (!data.ok) {

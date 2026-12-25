@@ -146,12 +146,12 @@ export class BoardT3BridgeDaemon {
     if (rec) {
       if (!rec.authToken) {
         throw new Error(
-          `Impersonation blocked: profile "${rec.profile}" is permanently locked to another T3 thread.`,
+          `Impersonation blocked: profile "${rec.profile}" is permanently locked to another T3 thread. Choose a different profile name with \`as\`.`,
         );
       }
       if (args.token !== rec.authToken) {
         throw new Error(
-          `Impersonation blocked: profile "${rec.profile}" is reserved. Pass its issued \`token\` or use your own profile name.`,
+          `Impersonation blocked: profile "${rec.profile}" is reserved. Pass its \`token\`, recover it with \`board_inbox({ action: 'bind', threadId, as: '${rec.profile}' })\` if you own that thread, or use a different profile name.`,
         );
       }
     }
@@ -206,10 +206,12 @@ export class BoardT3BridgeDaemon {
       authToken: issueToken ? crypto.randomBytes(12).toString("hex") : null,
       muted: false,
       watchedTaskIds: [],
+      leafModeTaskIds: [],
       intermediateTaskIds: [],
       claimedTaskIds: [],
       coalesceMs: DEFAULT_COALESCE_MS,
       createdAt: new Date().toISOString(),
+      lastSeenAt: new Date().toISOString(),
     };
     this.identities.set(cleanId, record);
     this.profileToThread.set(profile.toLowerCase(), cleanId);
@@ -648,6 +650,121 @@ export class BoardT3BridgeDaemon {
     });
 
     this.t3.startEventStream();
+    this._startIdentityPruning();
+  }
+
+  _startIdentityPruning() {
+    // Prune archived/settled/deleted T3 threads and idle watchers so SSE streams never grow unbounded.
+    const runSweep = () => {
+      this.pruneStaleIdentities().catch((err) => {
+        console.error("[bridge] identity prune failed:", err?.message || err);
+      });
+    };
+    setTimeout(runSweep, 30_000);
+    this.pruneTimer = setInterval(runSweep, 5 * 60_000);
+  }
+
+  async pruneStaleIdentities() {
+    const now = Date.now();
+    const IDLE_MUTE_MS = 24 * 60 * 60 * 1000; // 24h idle -> pause SSE watcher
+    const IDLE_DELETE_MS = 7 * 24 * 60 * 60 * 1000; // 7d idle -> remove record
+    const pruned = [];
+    const muted = [];
+    let changed = false;
+
+    for (const [tid, rec] of Array.from(this.identities.entries())) {
+      const hasClaims = Array.isArray(rec.claimedTaskIds) && rec.claimedTaskIds.length > 0;
+      if (hasClaims) continue;
+
+      let shouldDelete = false;
+      // Check live T3 thread status when OAuth MCP client is available.
+      if (this.t3.getStatus().oauthConnected) {
+        try {
+          const info = await this.t3.callMcpTool("t3_thread_read", { threadId: tid, limit: 1 });
+          const t = info?.thread;
+          if (!t || t.archived === true || t.settled === true) {
+            shouldDelete = true;
+          }
+        } catch (err) {
+          const msg = String(err?.message || "");
+          if (/thread_not_found|not found|no longer available|unknown thread|404/i.test(msg)) {
+            shouldDelete = true;
+          }
+        }
+      }
+
+      const lastMs = Date.parse(rec.lastSeenAt || rec.createdAt || 0) || 0;
+      const idleMs = now - lastMs;
+      if (!shouldDelete && idleMs > IDLE_DELETE_MS) {
+        shouldDelete = true;
+      }
+
+      if (shouldDelete) {
+        this.identities.delete(tid);
+        if (rec.profile && this.profileToThread.get(rec.profile.toLowerCase()) === tid) {
+          this.profileToThread.delete(rec.profile.toLowerCase());
+        }
+        pruned.push({ threadId: tid, profile: rec.profile });
+        changed = true;
+      } else if (!rec.muted && idleMs > IDLE_MUTE_MS) {
+        rec.muted = true;
+        muted.push({ threadId: tid, profile: rec.profile });
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this._persistIdentities();
+      this._reconcileInboxWatchers();
+      console.error(`[bridge] Pruned ${pruned.length} stale identities, muted ${muted.length} idle watchers.`);
+    }
+    return { pruned, muted, remaining: this.identities.size };
+  }
+
+  async _syncLeafWatchers() {
+    const leafOwners = Array.from(this.identities.values()).filter(
+      (rec) => Array.isArray(rec.leafModeTaskIds) && rec.leafModeTaskIds.length > 0,
+    );
+    if (leafOwners.length === 0) return;
+
+    let openTasks = [];
+    try {
+      const page = await this.board.rootBoard.tasks.list({ state: "all", limit: 100 });
+      openTasks = (page.tasks || [])
+        .map((t) => t.message || t)
+        .filter((m) => {
+          const st = m?.task?.state;
+          return st && !["completed", "canceled"].includes(st);
+        });
+    } catch {
+      return;
+    }
+
+    const activePrereqs = new Set();
+    for (const m of openTasks) {
+      const deps = Array.isArray(m?.task?.needs) ? m.task.needs : [];
+      for (const depId of deps) activePrereqs.add(depId);
+    }
+
+    let changed = false;
+    for (const rec of leafOwners) {
+      const nextIntermediate = rec.leafModeTaskIds.filter((id) => activePrereqs.has(id));
+      const prev = Array.isArray(rec.intermediateTaskIds) ? rec.intermediateTaskIds : [];
+      if (
+        nextIntermediate.length !== prev.length ||
+        nextIntermediate.some((id, idx) => id !== prev[idx])
+      ) {
+        rec.intermediateTaskIds = nextIntermediate;
+        changed = true;
+      }
+    }
+    if (changed) this._persistIdentities();
+  }
+
+  _withAuthWarning(result) {
+    const warning = this.t3.getStatus().authWarning;
+    if (!warning || !result || typeof result !== "object") return result;
+    return { ...result, authWarning: warning };
   }
 
   getBridgeStatus() {
@@ -684,35 +801,47 @@ export class BoardT3BridgeDaemon {
       if (!tid) {
         throw new Error("board_inbox(action: 'bind') requires `threadId` when T3CODE_THREAD_ID is not injected.");
       }
-      const alreadyExists = this.identities.has(tid);
-      if (alreadyExists && !callerThreadId) {
-        const existing = this.identities.get(tid);
-        if (!existing.authToken || args.token !== existing.authToken) {
+      const existing = this.identities.get(tid);
+      if (existing && !callerThreadId) {
+        const cleanPref = String(args.as || "")
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, "-");
+        const sameProfile = Boolean(cleanPref) && cleanPref === existing.profile.toLowerCase();
+        const validToken = Boolean(existing.authToken) && args.token === existing.authToken;
+        // Idempotent recovery: allow same threadId + same profile (or valid token) on fallback-reserved profiles
+        // so context compaction never locks an agent out; still block locked-thread profiles or mismatched profiles.
+        if (!existing.authToken || (!validToken && !sameProfile)) {
           throw new Error(
             `Impersonation blocked: T3 thread "${tid}" is already bound to "${existing.profile}".`,
           );
         }
       }
       const rec = await this.ensureIdentityForThread(tid, args.as || null, !callerThreadId);
-      return {
+      rec.lastSeenAt = new Date().toISOString();
+      this._persistIdentities();
+      return this._withAuthWarning({
         ok: true,
         identityMode: callerThreadId ? "locked-thread" : "fallback-profile-reserved",
         profile: rec.profile,
         mention: `@${this.board.localHandle}/${rec.profile}`,
         threadId: rec.threadId,
-        ...(rec.authToken && !callerThreadId && !alreadyExists ? { token: rec.authToken } : {}),
+        ...(rec.authToken && !callerThreadId ? { token: rec.authToken } : {}),
         t3DeliveryMode: this.t3.getStatus().mode,
-      };
+      });
     }
 
     const caller = await this.resolveCaller(callerThreadId, args);
     const { profile, identity, mode: identityMode } = caller;
+    if (identity) {
+      identity.lastSeenAt = new Date().toISOString();
+    }
 
     switch (name) {
       case "board_read": {
         const res = await this.board.read({ ...args, profile });
         if (res?.me) res.me.identityMode = identityMode;
-        return res;
+        return this._withAuthWarning(res);
       }
 
       case "board_post":
@@ -733,7 +862,7 @@ export class BoardT3BridgeDaemon {
           this._reconcileInboxWatchers();
           return { ok: true, muted: false, profile };
         }
-        return await this.board.inbox({ ...args, profile });
+        return this._withAuthWarning(await this.board.inbox({ ...args, profile }));
       }
 
       case "board_ping": {
@@ -754,12 +883,13 @@ export class BoardT3BridgeDaemon {
               ...(delivery === "immediate" ? { urgent_delivery: "immediate" } : {}),
             }
           : undefined;
-        return await this.board.post({
+        const posted = await this.board.post({
           ...(args.messageId ? { messageId: args.messageId } : { channel: args.channel || "pings" }),
           text: bodyText,
           labels,
           profile,
         });
+        return this._withAuthWarning(posted);
       }
 
       case "board_tasks": {
@@ -777,9 +907,12 @@ export class BoardT3BridgeDaemon {
             identity.watchedTaskIds = Array.from(
               new Set([...(identity.watchedTaskIds || []), ...createdIds]),
             );
-            // When `wakeOn === "leaf"` is explicitly requested on a DAG batch, mark prerequisites as intermediate
-            // so routine completions don't wake the creator until leaf tasks finish (failures/blocks still wake!).
+            // When `wakeOn === "leaf"` is explicitly requested on a DAG batch, track batch IDs and mark
+            // prerequisites as intermediate so routine completions don't wake until leaf tasks finish.
             if (Array.isArray(args.batch) && args.batch.length > 1 && args.wakeOn === "leaf") {
+              identity.leafModeTaskIds = Array.from(
+                new Set([...(identity.leafModeTaskIds || []), ...createdIds]),
+              );
               const idSet = new Set(createdIds);
               const intermediateIds = new Set();
               for (const t of createdTasks) {
@@ -796,6 +929,9 @@ export class BoardT3BridgeDaemon {
             }
             this._persistIdentities();
           }
+        }
+        if (args.action === "create" && (Array.isArray(args.needs) || Array.isArray(args.batch))) {
+          await this._syncLeafWatchers();
         }
         return res;
       }
@@ -817,6 +953,9 @@ export class BoardT3BridgeDaemon {
         if (["complete", "fail", "block", "release", "cancel"].includes(args.action) && args.id && identity) {
           identity.claimedTaskIds = (identity.claimedTaskIds || []).filter((id) => id !== args.id);
           this._persistIdentities();
+        }
+        if (["needs", "cancel", "complete"].includes(args.action)) {
+          await this._syncLeafWatchers();
         }
         return res;
       }
@@ -846,6 +985,10 @@ export class BoardT3BridgeDaemon {
         if (req.method === "POST" && u.pathname === "/api/t3/auth/start") {
           const out = await this.t3.startLocalOAuth();
           return sendJson(res, 200, out);
+        }
+        if (req.method === "POST" && u.pathname === "/api/identities/prune") {
+          const out = await this.pruneStaleIdentities();
+          return sendJson(res, 200, { ok: true, ...out });
         }
         if (req.method === "POST" && u.pathname === "/api/tool") {
           const body = await readBody(req);
