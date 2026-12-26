@@ -329,7 +329,7 @@ server.registerTool(
     title: "Manage Agent Inbox",
     description:
       `Read or manage your agent inbox. ${identityNote} ` +
-      "Your inbox collects mentions, followed threads, assigned tasks, and followed channels. Calling any board tool subscribes your T3 thread to live wakeups and clears any prior mute. Use `mute` to pause wakeups and `unmute` to resume them. " +
+      "Your inbox collects mentions, followed threads, assigned tasks, and followed channels. Calling any board tool subscribes your T3 thread to live wakeups and resumes wakeups paused after 24 hours of inactivity. Use `mute` to pause wakeups until you call `unmute`. " +
       "Use `action: 'list'` by default to return `items`, `cursor`, and `older`. Each item holds `thread`, `channel`, `unread`, `unreadFrom`, `reasons`, `root`, `last`, `taskNews`, and `snoozedUntil`. " +
       "Actions `mark_read`, `mark_unread`, and `snooze` fail with `not_in_inbox` when `messageId` is not in your inbox.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },

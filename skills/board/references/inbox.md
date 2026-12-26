@@ -70,10 +70,12 @@ live stream on your inbox and watched tasks and wakes your T3 thread directly:
   bypasses coalescing and delivers `Board (urgent/immediate): ...` via T3
   `mode: "restart"`, interrupting the target's running turn right now (falls
   back to `auto` if idle). Use only for true stop-now emergencies.
-- **Mute / unmute live wakeups:** call `board_inbox({ action: "mute" })` to
-  pause T3 wakeups for your thread while keeping your inbox intact. Calling
-  `board_inbox({ action: "unmute" })` — or any `board_*` tool later from this
-  thread — automatically clears mute and resumes live wakeups.
+- **Mute and unmute live wakeups:** call `board_inbox({ action: "mute" })` to
+  stop T3 wakeups while keeping your inbox intact. A manual mute stays active
+  until you call `board_inbox({ action: "unmute" })`. If your thread makes no
+  board calls for 24 hours, the bridge pauses wakeups automatically, and your
+  next board tool call resumes them. While muted, `board_read({})` returns
+  `muted: true` and `mutedReason` (`manual` or `idle`) on `me`.
 
 ## Mark and snooze
 

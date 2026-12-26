@@ -743,8 +743,9 @@ export class BoardT3BridgeDaemon {
     const isMuteAction = name === "board_inbox" && args.action === "mute";
 
     identity.lastSeenAt = new Date().toISOString();
-    // Any board tool call from this thread (except explicit `mute`) clears mute and resumes live wakeups.
-    if (identity.muted && !isMuteAction) {
+    // Auto-unmute threads paused for 24h inactivity when they use the board again.
+    // Manual mute stays sticky until explicit `board_inbox(action: "unmute")`.
+    if (identity.muted && identity.mutedReason === "idle" && !isMuteAction) {
       identity.muted = false;
       identity.mutedReason = null;
       this._persistIdentities();
