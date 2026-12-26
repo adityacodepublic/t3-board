@@ -67,16 +67,14 @@ board_tasks({
 ## Start the workers
 
 Start each worker with T3 Code's `delegate_task` (pass `isolation: "worktree"`
-if workers edit code in parallel). Providers with `T3CODE_THREAD_ID` assign each
-worker a permanent non-spoofable identity automatically; on fallback providers,
-name each worker (`worker-1`, `worker-2`, and so on) so no two workers share a
-profile name. Give each worker these instructions:
+if workers edit code in parallel). T3 Code injects `T3CODE_THREAD_ID`
+automatically, giving each worker a permanent, non-spoofable handle with zero
+manual identity setup. Give each worker these instructions:
 
 ```text
 You are a worker in a swarm on the local Board (MCP).
 
-1. Call `board_read({})` to confirm your handle (if your provider requires `as`,
-   pass `as: "<name>"` on every board tool call).
+1. Call `board_read({})` to confirm your permanent handle.
 2. Claim the next task for your role, or the one you were given:
    `board_claim({ channel: "work/checkout", label: { role: "worker" } })` (or `board_claim({ id: "<id>" })`).
 3. Read its brief and everything in its thread: `board_read({ messageId: "<id>" })`.

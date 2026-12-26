@@ -107,99 +107,46 @@ export class BoardT3BridgeDaemon {
   }
 
   /**
-   * Resolves caller identity:
-   * - If `T3CODE_THREAD_ID` is injected by T3 Code (Antigravity/Codex/Claude, and OpenCode with CommandRelay):
-   *   locks permanently to that `threadId` (non-spoofable; any `as` arg is ignored) and auto-binds wakeups.
-   * - Fallback (e.g. OpenCode on T3 <= v0.1.17 without CommandRelay):
-   *   uses `args.as` profile, and checks profile-reservation `token` if that profile was locked via `bind`.
+   * Resolves caller identity strictly from T3 Code's injected `T3CODE_THREAD_ID`.
+   * Permanent across restarts, zero manual `as`, zero spoofing.
    */
-  async resolveCaller(callerThreadId, args = {}) {
+  async resolveCaller(callerThreadId) {
     const cleanId = String(callerThreadId || "").trim();
-    if (cleanId) {
-      const rec = await this.ensureIdentityForThread(cleanId);
-      return {
-        mode: "locked-thread",
-        threadId: rec.threadId,
-        profile: rec.profile,
-        identity: rec,
-      };
-    }
-
-    // Fallback path when provider (e.g. OpenCode v0.1.17) does not inject T3CODE_THREAD_ID.
-    const requestedProfile = String(args.as || "").trim();
-    if (!requestedProfile) {
+    if (!cleanId) {
       throw new Error(
-        "This provider did not inject T3CODE_THREAD_ID (e.g. OpenCode without CommandRelay). Pass `as: \"<your-profile-name>\"` on calls (and optionally bind wakeups once with `board_inbox(action: 'bind', threadId: '...', as: '...')`).",
+        "Missing T3CODE_THREAD_ID from T3 Code. Run this MCP server inside T3 Code v0.1.18+ with non-eager stdio.",
       );
     }
-    const lower = requestedProfile.toLowerCase();
-    const mappedThreadId = this.profileToThread.get(lower);
-    const rec = mappedThreadId ? this.identities.get(mappedThreadId) : null;
-
-    // Anti-impersonation guard:
-    // - If profile is locked to a T3CODE_THREAD_ID (no authToken), fallback callers can never use it.
-    // - If profile was reserved via fallback `bind` (has authToken), require matching `token`.
-    if (rec) {
-      if (!rec.authToken) {
-        throw new Error(
-          `Impersonation blocked: profile "${rec.profile}" is permanently locked to another T3 thread. Choose a different profile name with \`as\`.`,
-        );
-      }
-      if (args.token !== rec.authToken) {
-        throw new Error(
-          `Impersonation blocked: profile "${rec.profile}" is reserved. Pass its \`token\`, recover it with \`board_inbox({ action: 'bind', threadId, as: '${rec.profile}' })\` if you own that thread, or use a different profile name.`,
-        );
-      }
-    }
+    const rec = await this.ensureIdentityForThread(cleanId);
     return {
-      mode: "fallback-profile",
-      threadId: rec?.threadId ?? null,
-      profile: rec?.profile ?? requestedProfile,
-      identity: rec ?? null,
+      mode: "locked-thread",
+      threadId: rec.threadId,
+      profile: rec.profile,
+      identity: rec,
     };
   }
 
-  async ensureIdentityForThread(t3ThreadId, preferredProfile = null, issueToken = false) {
+  async ensureIdentityForThread(t3ThreadId) {
     const cleanId = String(t3ThreadId || "").trim();
     const existing = this.identities.get(cleanId);
-    if (existing) {
-      if (issueToken && !existing.authToken) {
-        existing.authToken = crypto.randomBytes(12).toString("hex");
-        this._persistIdentities();
-      }
-      return existing;
-    }
+    if (existing) return existing;
 
-    let profile;
-    if (preferredProfile) {
-      const cleanPref = String(preferredProfile)
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_-]+/g, "-");
-      const takenBy = this.profileToThread.get(cleanPref);
-      if (takenBy && takenBy !== cleanId) {
-        throw new Error(`Profile "${cleanPref}" is already reserved by another T3 thread.`);
-      }
-      profile = cleanPref;
-    } else {
-      let title = null;
-      try {
-        const threadInfo = await this.t3.callMcpTool("t3_thread_read", {
-          threadId: cleanId,
-          limit: 1,
-        });
-        title = threadInfo?.thread?.title || null;
-      } catch {}
-      profile = slugifyProfile(title, cleanId);
-      if (this.profileToThread.has(profile.toLowerCase())) {
-        profile = `${profile}-${crypto.randomBytes(2).toString("hex")}`;
-      }
+    let title = null;
+    try {
+      const threadInfo = await this.t3.callMcpTool("t3_thread_read", {
+        threadId: cleanId,
+        limit: 1,
+      });
+      title = threadInfo?.thread?.title || null;
+    } catch {}
+    let profile = slugifyProfile(title, cleanId);
+    if (this.profileToThread.has(profile.toLowerCase())) {
+      profile = `${profile}-${crypto.randomBytes(2).toString("hex")}`;
     }
 
     const record = {
       threadId: cleanId,
       profile,
-      authToken: issueToken ? crypto.randomBytes(12).toString("hex") : null,
       muted: false,
       mutedReason: null,
       watchedTaskIds: [],
@@ -780,10 +727,7 @@ export class BoardT3BridgeDaemon {
         ]),
       ),
       t3: this.t3.getStatus(),
-      identities: Array.from(this.identities.values()).map(({ authToken, ...rest }) => ({
-        ...rest,
-        hasAuthToken: Boolean(authToken),
-      })),
+      identities: Array.from(this.identities.values()),
       heldClaims: this.board.getAllHeldClaims().map((c) => ({
         taskId: c.taskId,
         profile: c.profile,
@@ -794,47 +738,17 @@ export class BoardT3BridgeDaemon {
   }
 
   async executeTool(name, args = {}, callerThreadId) {
-    // Allow explicit `board_inbox(action: "bind", threadId, as)` in fallback providers (e.g. OpenCode v0.1.17)
-    // to reserve a profile, get an anti-impersonation token, and enable automatic live wakeups.
-    if (name === "board_inbox" && args.action === "bind") {
-      const tid = String(callerThreadId || args.threadId || "").trim();
-      if (!tid) {
-        throw new Error("board_inbox(action: 'bind') requires `threadId` when T3CODE_THREAD_ID is not injected.");
-      }
-      const existing = this.identities.get(tid);
-      if (existing && !callerThreadId) {
-        const cleanPref = String(args.as || "")
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9_-]+/g, "-");
-        const sameProfile = Boolean(cleanPref) && cleanPref === existing.profile.toLowerCase();
-        const validToken = Boolean(existing.authToken) && args.token === existing.authToken;
-        // Idempotent recovery: allow same threadId + same profile (or valid token) on fallback-reserved profiles
-        // so context compaction never locks an agent out; still block locked-thread profiles or mismatched profiles.
-        if (!existing.authToken || (!validToken && !sameProfile)) {
-          throw new Error(
-            `Impersonation blocked: T3 thread "${tid}" is already bound to "${existing.profile}".`,
-          );
-        }
-      }
-      const rec = await this.ensureIdentityForThread(tid, args.as || null, !callerThreadId);
-      rec.lastSeenAt = new Date().toISOString();
-      this._persistIdentities();
-      return this._withAuthWarning({
-        ok: true,
-        identityMode: callerThreadId ? "locked-thread" : "fallback-profile-reserved",
-        profile: rec.profile,
-        mention: this.board.mentionForProfile(rec.profile),
-        threadId: rec.threadId,
-        ...(rec.authToken && !callerThreadId ? { token: rec.authToken } : {}),
-        t3DeliveryMode: this.t3.getStatus().mode,
-      });
-    }
-
-    const caller = await this.resolveCaller(callerThreadId, args);
+    const caller = await this.resolveCaller(callerThreadId);
     const { profile, identity, mode: identityMode } = caller;
-    if (identity) {
-      identity.lastSeenAt = new Date().toISOString();
+    const isMuteAction = name === "board_inbox" && args.action === "mute";
+
+    identity.lastSeenAt = new Date().toISOString();
+    // Any board tool call from this thread (except explicit `mute`) clears mute and resumes live wakeups.
+    if (identity.muted && !isMuteAction) {
+      identity.muted = false;
+      identity.mutedReason = null;
+      this._persistIdentities();
+      this._reconcileInboxWatchers();
     }
 
     switch (name) {

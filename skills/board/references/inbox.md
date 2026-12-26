@@ -71,8 +71,9 @@ live stream on your inbox and watched tasks and wakes your T3 thread directly:
   `mode: "restart"`, interrupting the target's running turn right now (falls
   back to `auto` if idle). Use only for true stop-now emergencies.
 - **Mute / unmute live wakeups:** call `board_inbox({ action: "mute" })` to
-  suppress T3 wakeups for your thread while keeping your inbox intact; call
-  `board_inbox({ action: "unmute" })` to resume.
+  pause T3 wakeups for your thread while keeping your inbox intact. Calling
+  `board_inbox({ action: "unmute" })` — or any `board_*` tool later from this
+  thread — automatically clears mute and resumes live wakeups.
 
 ## Mark and snooze
 

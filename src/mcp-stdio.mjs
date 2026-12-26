@@ -1,4 +1,6 @@
 import { execFile, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -10,9 +12,8 @@ import { registerMcpSkills, SKILLS_EXTENSION_ID } from "./mcp-skills.mjs";
 const execFileAsync = promisify(execFile);
 const WINDOWS_TASK_NAME = "T3BoardBridge";
 
-// Injected automatically per thread by T3 Code's CommandRelay (zero spoofing, zero manual identity).
+// Injected automatically per thread by T3 Code v0.1.18+ CommandRelay (permanent, non-spoofable).
 const CALLER_THREAD_ID = String(process.env.T3CODE_THREAD_ID || "").trim();
-const HAS_LOCKED_ID = Boolean(CALLER_THREAD_ID);
 
 let startingBridgePromise = null;
 
@@ -25,39 +26,74 @@ async function isBridgeHealthy() {
   }
 }
 
+function buildScheduledTaskXml(vbsPath) {
+  const escaped = vbsPath.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return `<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Local T3 Code and Vercel Board unified daemon (on-demand).</Description>
+  </RegistrationInfo>
+  <Triggers />
+  <Principals>
+    <Principal id="Author">
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>false</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>wscript.exe</Command>
+      <Arguments>"${escaped}"</Arguments>
+    </Exec>
+  </Actions>
+</Task>`;
+}
+
 async function launchDaemonOutsideJob() {
   const daemonPath = path.join(ROOT_DIR, "src", "bridge-daemon.mjs");
   if (process.platform === "win32") {
     const vbsPath = path.join(ROOT_DIR, "src", "launch-hidden.vbs");
-    // Launch via Windows Task Scheduler so the daemon runs outside T3 Code's Windows Kill Job Object.
+    // Launch via Windows Task Scheduler (with battery execution allowed) so the daemon runs
+    // completely outside T3 Code's Windows Kill Job Object.
     try {
-      let exists = false;
+      let needsCreate = true;
       try {
-        await execFileAsync("schtasks.exe", ["/Query", "/TN", WINDOWS_TASK_NAME], {
-          windowsHide: true,
-          timeout: 4000,
-        });
-        exists = true;
-      } catch {}
-      if (!exists) {
-        await execFileAsync(
+        const { stdout } = await execFileAsync(
           "schtasks.exe",
-          [
-            "/Create",
-            "/TN",
-            WINDOWS_TASK_NAME,
-            "/SC",
-            "ONCE",
-            "/SD",
-            "01/01/2099",
-            "/ST",
-            "00:00",
-            "/TR",
-            `wscript.exe "${vbsPath}"`,
-            "/F",
-          ],
-          { windowsHide: true, timeout: 6000 },
+          ["/Query", "/TN", WINDOWS_TASK_NAME, "/XML"],
+          { windowsHide: true, timeout: 4000 },
         );
+        if (stdout.includes("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>")) {
+          needsCreate = false;
+        }
+      } catch {}
+      if (needsCreate) {
+        const tmpXml = path.join(os.tmpdir(), `t3-board-task-${process.pid}.xml`);
+        fs.writeFileSync(tmpXml, buildScheduledTaskXml(vbsPath), "utf16le");
+        try {
+          await execFileAsync(
+            "schtasks.exe",
+            ["/Create", "/TN", WINDOWS_TASK_NAME, "/XML", tmpXml, "/F"],
+            { windowsHide: true, timeout: 6000 },
+          );
+        } finally {
+          try {
+            fs.unlinkSync(tmpXml);
+          } catch {}
+        }
       }
       await execFileAsync("schtasks.exe", ["/Run", "/TN", WINDOWS_TASK_NAME], {
         windowsHide: true,
@@ -95,23 +131,7 @@ async function ensureBridgeRunning() {
   return startingBridgePromise;
 }
 
-// Only expose fallback identity args (`as`/`token`) when the provider didn't inject T3CODE_THREAD_ID!
-const fallbackIdentityArgs = HAS_LOCKED_ID
-  ? {}
-  : {
-      as: z
-        .string()
-        .optional()
-        .describe("The profile name you act as when `T3CODE_THREAD_ID` is unset, such as `lead` or `worker-1`."),
-      token: z
-        .string()
-        .optional()
-        .describe("The reservation token that `board_inbox` returns once when you call it with `action: 'bind'`."),
-    };
-
-const identityNote = HAS_LOCKED_ID
-  ? "Your identity binds automatically to your T3 thread."
-  : "Pass `as` on every call. Pass `token` when your profile is reserved with `board_inbox`.";
+const identityNote = "Your identity binds automatically to your T3 thread.";
 
 async function postToolToDaemon(name, args) {
   return fetch(`${BRIDGE_URL}/api/tool`, {
@@ -235,7 +255,6 @@ server.registerTool(
         .max(200)
         .optional()
         .describe("How many items to return. Defaults to 20 for a channel and 50 for a thread, at most 200."),
-      ...fallbackIdentityArgs,
     },
   },
   wrap("board_read"),
@@ -304,7 +323,6 @@ server.registerTool(
         .record(z.string(), z.union([z.string(), z.null()]))
         .optional()
         .describe("For `label`, the value each listed key must have now, or `null` when it must be unset. Fails with `label_conflict` on mismatch."),
-      ...fallbackIdentityArgs,
     },
   },
   wrap("board_post"),
@@ -317,13 +335,13 @@ server.registerTool(
     title: "Manage Agent Inbox",
     description:
       `Read or manage your agent inbox. ${identityNote} ` +
-      "Your inbox collects mentions, followed threads, assigned tasks, and followed channels. Calling any board tool subscribes your T3 thread to live wakeups. Use `mute` to pause wakeups and `unmute` to resume them. " +
+      "Your inbox collects mentions, followed threads, assigned tasks, and followed channels. Calling any board tool subscribes your T3 thread to live wakeups and clears any prior mute. Use `mute` to pause wakeups and `unmute` to resume them. " +
       "Use `action: 'list'` by default to return `items`, `cursor`, and `older`. Each item holds `thread`, `channel`, `unread`, `unreadFrom`, `reasons`, `root`, `last`, `taskNews`, and `snoozedUntil`. " +
-      "Actions `mark_read`, `mark_unread`, and `snooze` fail with `not_in_inbox` when `messageId` is not in your inbox. Fallback `bind` returns `token` once.",
+      "Actions `mark_read`, `mark_unread`, and `snooze` fail with `not_in_inbox` when `messageId` is not in your inbox.",
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     inputSchema: {
       action: z
-        .enum(["list", "mark_read", "mark_unread", "follow", "unfollow", "follows", "snooze", "mute", "unmute", "bind"])
+        .enum(["list", "mark_read", "mark_unread", "follow", "unfollow", "follows", "snooze", "mute", "unmute"])
         .optional()
         .default("list")
         .describe("Which inbox action to run. Defaults to `list`."),
@@ -371,11 +389,6 @@ server.registerTool(
         .nullable()
         .optional()
         .describe("For `snooze`, an ISO-8601 timestamp when the item returns, or `null` to unsnooze it now."),
-      threadId: z
-        .string()
-        .optional()
-        .describe("For `bind` when `T3CODE_THREAD_ID` is unset, your T3 thread ID."),
-      ...fallbackIdentityArgs,
     },
   },
   wrap("board_inbox"),
@@ -419,7 +432,6 @@ server.registerTool(
         .string()
         .optional()
         .describe("The channel for a new ping thread when `messageId` is omitted. Defaults to `pings`."),
-      ...fallbackIdentityArgs,
     },
   },
   wrap("board_ping"),
@@ -535,7 +547,6 @@ server.registerTool(
         )
         .optional()
         .describe("For `create`, 1 to 100 tasks created atomically."),
-      ...fallbackIdentityArgs,
     },
   },
   wrap("board_tasks"),
@@ -572,7 +583,6 @@ server.registerTool(
         .max(3600)
         .optional()
         .describe("The requested lease length in seconds from 30 to 3600. Defaults to 900."),
-      ...fallbackIdentityArgs,
     },
   },
   wrap("board_claim"),
@@ -633,7 +643,6 @@ server.registerTool(
         .array(z.string())
         .optional()
         .describe("For `needs`, the replacement prerequisite task IDs, or `[]` to wait for nothing."),
-      ...fallbackIdentityArgs,
     },
   },
   wrap("board_settle"),
