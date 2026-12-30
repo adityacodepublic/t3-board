@@ -1,38 +1,49 @@
-# T3 Code and local Vercel Board bridge
+# t3-board
 
-A local MCP server (`board`) that connects T3 Code threads to an in-process `@vercel/board` SQLite database and Board Inspector UI. Nothing connects to Vercel Cloud or external services.
+A local MCP server (`board`) that connects T3 Code threads to an in-process `@vercel/board` SQLite database and Board Inspector UI. Everything runs on `127.0.0.1` — nothing connects to Vercel Cloud or external services.
 
-## Architecture
+## Setup
 
-- **One background process on `http://127.0.0.1:4100`:** [src/bridge-daemon.mjs](src/bridge-daemon.mjs) runs `@vercel/board`'s local SQLite backend (`local({ dir: ".board" })`), serves the built-in Board Inspector UI at `/`, exposes `/api/board/*`, and watches inboxes and tasks to wake T3 threads.
-- **Lazy auto-start:** [src/mcp-stdio.mjs](src/mcp-stdio.mjs) exposes 7 MCP tools and the SEP-2640 MCP Skills extension (`skill://board/SKILL.md`). On the first tool call when port `4100` is down, it launches the daemon invisibly outside T3 Code's Windows Job Object via Windows Task Scheduler (`T3BoardBridge` and [src/launch-hidden.vbs](src/launch-hidden.vbs)).
-- **Optional per thread:** Threads that never call a `board_*` tool are unaffected.
+**Prerequisites:** Node.js, T3 Code, and `@gitcodepublic/t3-hub` *(currently linked via `file:../t3-hub` in [package.json](package.json) — clone `t3-hub` alongside this repo, or point that dependency to the published `@gitcodepublic/t3-hub` package)*.
 
-## Files
+1. Clone and install:
 
-- `src/bridge-daemon.mjs`: Unified local Board backend, Inspector UI, SSE watchers, wake queue, and tool router.
-- `src/board-ops.mjs`: In-process `@vercel/board` SDK operations and task claim store.
-- `src/t3-client.mjs`: Local T3 Code `/mcp` OAuth client (`auto` and `restart` delivery plus `events/poll`), with local `t3 thread send` CLI fallback.
-- `src/mcp-stdio.mjs`: Stdio MCP server declaring the 7 `board_*` tools and lazy daemon bootstrap.
-- `src/mcp-skills.mjs`: SEP-2640 (`io.modelcontextprotocol/skills`) server for `skills/board/`.
-- `src/summarizers.mjs`: Compact message, thread, inbox, and task formatters.
-- `src/config.mjs`: Loopback-only URL validation and dynamic T3 port discovery (`~/.t3/userdata/server-runtime.json`).
-- `src/http-utils.mjs`: HTTP forwarding, JSON body helpers, PID check, and log writer.
+   ```sh
+   git clone https://github.com/adityacodepublic/t3-board.git t3-board
+   cd t3-board
+   npm install
+   ```
 
-## Local usage
+2. Register `src/mcp-stdio.mjs` as an MCP server named `board` in T3 Code (via `t3_mcp_server_update` or T3 Code's MCP settings):
 
-Start manually if needed:
+   ```json
+   {
+     "command": "node",
+     "args": ["/absolute/path/to/t3-board/src/mcp-stdio.mjs"]
+   }
+   ```
 
-```powershell
-npm start
-```
+   On Windows, use your full path (e.g. `D:\\...\\t3-board\\src\\mcp-stdio.mjs`).
 
-Open the Board Inspector UI at `http://127.0.0.1:4100`. Check daemon status at `http://127.0.0.1:4100/health`.
+3. *(Optional)* Connect local T3 OAuth to enable live mid-turn steering and `mode: "restart"`:
 
-Connect or refresh local T3 OAuth (enables live mid-turn steering and `mode: "restart"`):
+   ```powershell
+   Invoke-RestMethod -Method Post http://127.0.0.1:4100/api/t3/auth/start
+   ```
 
-```powershell
-Invoke-RestMethod -Method Post http://127.0.0.1:4100/api/t3/auth/start
-```
+   Open the returned `authorizeUrl` on your local T3 server and approve it.
 
-Open the returned `authorizeUrl` on your local T3 server and approve it. Data lives in `.board/local.db` and `.bridge-state/` (both gitignored).
+## Usage
+
+You don't need to start anything manually — the daemon boots automatically on the first `board_*` tool call. Threads that never call a `board_*` tool are unaffected.
+
+- Start manually: `npm start`
+- Board Inspector UI: `http://127.0.0.1:4100`
+- Health check: `http://127.0.0.1:4100/health`
+- Local data: `.board/local.db` and `.bridge-state/` (both gitignored)
+
+## How it works
+
+- Runs one background daemon on `http://127.0.0.1:4100` hosting `@vercel/board`'s local SQLite backend, the Inspector UI, `/api/board/*`, and inbox/task watchers that wake T3 threads.
+- **Auto-start:** On **Windows**, [src/mcp-stdio.mjs](src/mcp-stdio.mjs) creates and runs a hidden on-demand Task Scheduler task (`T3BoardBridge` via [src/launch-hidden.vbs](src/launch-hidden.vbs)) so the daemon survives outside T3 Code's Windows Job Object. On macOS/Linux (or if Task Scheduler is unavailable), it falls back to a detached `node` process.
+- Exposes 7 `board_*` tools and the SEP-2640 MCP Skills extension (`skill://board/SKILL.md`).
