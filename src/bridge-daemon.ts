@@ -3,7 +3,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { inspector } from "@vercel/board/inspect";
-import { LocalBoardOps } from "./board-ops.mjs";
+import { LocalBoardOps } from "./board-ops.ts";
 import {
   BOARD_DIR,
   BOARD_URL,
@@ -14,7 +14,7 @@ import {
   ensureStateDir,
   readJsonFile,
   writeJsonFile,
-} from "./config.mjs";
+} from "./config.ts";
 import {
   appendLog,
   forwardWebHandler,
@@ -22,9 +22,9 @@ import {
   quietSqliteWarning,
   readBody,
   sendJson,
-} from "./http-utils.mjs";
-import { authorOf } from "./summarizers.mjs";
-import { LocalT3Client } from "./t3-client.mjs";
+} from "./http-utils.ts";
+import { authorOf } from "./summarizers.ts";
+import { type BoardT3Status, LocalT3Client } from "./t3-client.ts";
 
 quietSqliteWarning();
 
@@ -34,7 +34,59 @@ const PID_FILE = path.join(STATE_DIR, "bridge.pid");
 const MAX_WAKE_LOG = 100;
 const DEFAULT_COALESCE_MS = 3000;
 
-function actorMatchesProfile(actor, profile, localPrincipal) {
+export interface IdentityRecord {
+  threadId: string;
+  profile: string;
+  muted: boolean;
+  mutedReason: "manual" | "idle" | null;
+  watchedTaskIds: string[];
+  leafModeTaskIds: string[];
+  intermediateTaskIds: string[];
+  claimedTaskIds: string[];
+  coalesceMs: number;
+  createdAt: string;
+  lastSeenAt: string;
+}
+
+export interface PendingWakeItem {
+  priority: "urgent" | "ping";
+  urgentDelivery: "auto" | "immediate";
+  kind: string;
+  threadId?: string;
+  from?: string;
+  summary?: string;
+  dedupeKey?: string;
+  urgentText?: string;
+}
+
+export interface WakeEntry {
+  at: string;
+  t3ThreadId: string;
+  priority: "urgent" | "ping";
+  urgentDelivery?: "auto" | "immediate";
+  mode: "auto" | "restart";
+  count: number;
+  kinds: string[];
+  via?: string;
+  ok: boolean;
+  error?: string;
+  preview: string;
+}
+
+interface InboxWatcherState {
+  abort: AbortController;
+  status: string;
+  lastCursor: string | null;
+}
+
+interface CallerIdentity {
+  mode: "locked-thread";
+  threadId: string;
+  profile: string;
+  identity: IdentityRecord;
+}
+
+function actorMatchesProfile(actor: any, profile: string, localPrincipal: string | null): boolean {
   if (!actor || !profile) return false;
   const p = String(profile).trim().toLowerCase();
   const id = String(actor.id || actor.actor || "").toLowerCase();
@@ -47,7 +99,7 @@ function actorMatchesProfile(actor, profile, localPrincipal) {
   return false;
 }
 
-function slugifyProfile(raw, threadId) {
+function slugifyProfile(raw: string | null, threadId: string): string {
   const hash = crypto.createHash("sha256").update(threadId).digest("hex").slice(0, 4);
   const cleaned = String(raw || "")
     .toLowerCase()
@@ -60,24 +112,28 @@ function slugifyProfile(raw, threadId) {
 }
 
 export class BoardT3BridgeDaemon {
-  constructor() {
-    this.board = new LocalBoardOps();
-    this.t3 = new LocalT3Client();
-    // Permanent threadId -> identity & wake record
-    // { threadId, profile, muted, watchedTaskIds: [], claimedTaskIds: [], coalesceMs, createdAt }
-    this.identities = new Map();
-    this.profileToThread = new Map();
-    this.inboxWatchers = new Map(); // profileLower -> { abort, status, lastCursor }
-    this.globalWatchAbort = null;
-    this.globalWatchStatus = "starting";
-    this.pendingWakes = new Map(); // t3ThreadId -> { timer, items: [] }
-    this.recentUrgentByThread = new Map(); // `${t3ThreadId}::${boardThreadId}` -> timestampMs
-    this.seenEvents = new Set();
-    this.wakeLog = readJsonFile(WAKES_FILE, []);
-    this.leaseTimer = null;
-    this.server = null;
+  board = new LocalBoardOps();
+  t3 = new LocalT3Client();
+  identities = new Map<string, IdentityRecord>();
+  profileToThread = new Map<string, string>();
+  inboxWatchers = new Map<string, InboxWatcherState>();
+  globalWatchAbort: AbortController | null = null;
+  globalWatchStatus = "starting";
+  pendingWakes = new Map<
+    string,
+    { timer: ReturnType<typeof setTimeout> | null; items: PendingWakeItem[] }
+  >();
+  recentUrgentByThread = new Map<string, number>();
+  seenEvents = new Set<string>();
+  wakeLog: WakeEntry[];
+  leaseTimer: ReturnType<typeof setInterval> | null = null;
+  pruneTimer: ReturnType<typeof setInterval> | null = null;
+  server: http.Server | null = null;
+  inspectorHandler: ((req: Request) => Promise<Response> | Response) | null = null;
 
-    const saved = readJsonFile(IDENTITIES_FILE, []);
+  constructor() {
+    this.wakeLog = readJsonFile<WakeEntry[]>(WAKES_FILE, []);
+    const saved = readJsonFile<IdentityRecord[]>(IDENTITIES_FILE, []);
     for (const rec of Array.isArray(saved) ? saved : []) {
       if (rec?.threadId && rec?.profile) {
         this.identities.set(rec.threadId, rec);
@@ -86,31 +142,33 @@ export class BoardT3BridgeDaemon {
     }
   }
 
-  _persistIdentities() {
+  private _persistIdentities(): void {
     writeJsonFile(IDENTITIES_FILE, Array.from(this.identities.values()));
   }
 
-  _recordWake(entry) {
+  private _recordWake(entry: Omit<WakeEntry, "at">): void {
     this.wakeLog.unshift({ at: new Date().toISOString(), ...entry });
     if (this.wakeLog.length > MAX_WAKE_LOG) this.wakeLog.length = MAX_WAKE_LOG;
     writeJsonFile(WAKES_FILE, this.wakeLog);
   }
 
-  _markSeen(key) {
+  private _markSeen(key: string): boolean {
     if (this.seenEvents.has(key)) return false;
     this.seenEvents.add(key);
     if (this.seenEvents.size > 4000) {
       const iter = this.seenEvents.values();
-      for (let i = 0; i < 1000; i++) this.seenEvents.delete(iter.next().value);
+      for (let i = 0; i < 1000; i++) {
+        const next = iter.next().value;
+        if (next !== undefined) this.seenEvents.delete(next);
+      }
     }
     return true;
   }
 
   /**
    * Resolves caller identity strictly from T3 Code's injected `T3CODE_THREAD_ID`.
-   * Permanent across restarts, zero manual `as`, zero spoofing.
    */
-  async resolveCaller(callerThreadId) {
+  async resolveCaller(callerThreadId: string): Promise<CallerIdentity> {
     const cleanId = String(callerThreadId || "").trim();
     if (!cleanId) {
       throw new Error(
@@ -126,14 +184,14 @@ export class BoardT3BridgeDaemon {
     };
   }
 
-  async ensureIdentityForThread(t3ThreadId) {
+  async ensureIdentityForThread(t3ThreadId: string): Promise<IdentityRecord> {
     const cleanId = String(t3ThreadId || "").trim();
     const existing = this.identities.get(cleanId);
     if (existing) return existing;
 
-    let title = null;
+    let title: string | null = null;
     try {
-      const threadInfo = await this.t3.callMcpTool("t3_thread_read", {
+      const threadInfo = await this.t3.callMcpTool<{ thread?: { title?: string } }>("t3_thread_read", {
         threadId: cleanId,
         limit: 1,
       });
@@ -144,7 +202,7 @@ export class BoardT3BridgeDaemon {
       profile = `${profile}-${crypto.randomBytes(2).toString("hex")}`;
     }
 
-    const record = {
+    const record: IdentityRecord = {
       threadId: cleanId,
       profile,
       muted: false,
@@ -165,11 +223,10 @@ export class BoardT3BridgeDaemon {
     return record;
   }
 
-  _recordUrgentSuppression(t3ThreadId, boardThreadId) {
+  private _recordUrgentSuppression(t3ThreadId: string, boardThreadId?: string): void {
     if (!t3ThreadId || !boardThreadId) return;
     const now = Date.now();
     this.recentUrgentByThread.set(`${t3ThreadId}::${boardThreadId}`, now);
-    // Drop any already-queued non-urgent pings for this same board thread.
     const bucket = this.pendingWakes.get(t3ThreadId);
     if (bucket) {
       bucket.items = bucket.items.filter((i) => String(i.threadId || "") !== String(boardThreadId));
@@ -185,7 +242,11 @@ export class BoardT3BridgeDaemon {
     }
   }
 
-  _queueWake(t3ThreadId, item, coalesceMs = DEFAULT_COALESCE_MS) {
+  private _queueWake(
+    t3ThreadId: string,
+    item: PendingWakeItem,
+    coalesceMs = DEFAULT_COALESCE_MS,
+  ): void {
     if (!t3ThreadId) return;
     const identity = this.identities.get(t3ThreadId);
     if (identity?.muted) return;
@@ -196,11 +257,10 @@ export class BoardT3BridgeDaemon {
     if (item.priority === "urgent") {
       this._recordUrgentSuppression(t3ThreadId, item.threadId);
       this._sendImmediateUrgent(t3ThreadId, item).catch((err) => {
-        console.error(`[bridge] urgent wake failed for ${t3ThreadId}:`, err?.message || err);
+        console.error(`[bridge] urgent wake failed for ${t3ThreadId}:`, (err as Error)?.message || err);
       });
       return;
     }
-    // Suppress redundant follow-up non-urgent ping for the same board thread right after an urgent wake.
     if (item.threadId) {
       const lastUrgent = this.recentUrgentByThread.get(`${t3ThreadId}::${item.threadId}`);
       if (lastUrgent && Date.now() - lastUrgent < 6000) {
@@ -216,15 +276,14 @@ export class BoardT3BridgeDaemon {
     if (bucket.timer) clearTimeout(bucket.timer);
     bucket.timer = setTimeout(() => {
       this._flushPing(t3ThreadId).catch((err) => {
-        console.error(`[bridge] flushPing failed for ${t3ThreadId}:`, err?.message || err);
+        console.error(`[bridge] flushPing failed for ${t3ThreadId}:`, (err as Error)?.message || err);
       });
     }, Math.max(200, Math.min(coalesceMs, 10_000)));
   }
 
-  async _sendImmediateUrgent(t3ThreadId, item) {
+  private async _sendImmediateUrgent(t3ThreadId: string, item: PendingWakeItem): Promise<void> {
     const t3Mode = item.urgentDelivery === "immediate" ? "restart" : "auto";
     const label = t3Mode === "restart" ? "Board (urgent/immediate)" : "Board (urgent)";
-    // Clean, minimal UI message — zero boilerplate syntax!
     const message = `${label}: #${item.threadId || "?"} from ${item.from || "board"} — ${item.urgentText}`;
     const clientRequestId = `board-urgent:${crypto.randomUUID()}`;
     try {
@@ -255,21 +314,20 @@ export class BoardT3BridgeDaemon {
         count: 1,
         kinds: [item.kind],
         ok: false,
-        error: err?.message || String(err),
+        error: (err as Error)?.message || String(err),
         preview: message.slice(0, 200),
       });
-      console.error(`[bridge] Failed urgent wake for ${t3ThreadId}:`, err?.message || err);
+      console.error(`[bridge] Failed urgent wake for ${t3ThreadId}:`, (err as Error)?.message || err);
     }
   }
 
-  async _flushPing(t3ThreadId) {
+  private async _flushPing(t3ThreadId: string): Promise<void> {
     const bucket = this.pendingWakes.get(t3ThreadId);
     if (!bucket || bucket.items.length === 0) return;
     this.pendingWakes.delete(t3ThreadId);
     const items = bucket.items;
 
-    // Group updates cleanly by board thread so the 1-line wake says WHAT happened (no opaque "+1").
-    const byThread = new Map();
+    const byThread = new Map<string, PendingWakeItem>();
     for (const i of items) {
       const key = String(i.threadId || i.kind || "?");
       const existing = byThread.get(key);
@@ -291,7 +349,6 @@ export class BoardT3BridgeDaemon {
         return `${tid} ${who}`.trim();
       });
     const more = byThread.size > 5 ? ` (+${byThread.size - 5} more)` : "";
-    // Clean 1-line notification with zero tool boilerplate in chat UI!
     const message = `Board: ${parts.join(", ")}${more}`;
     const clientRequestId = `board-ping:${crypto.randomUUID()}`;
 
@@ -321,15 +378,15 @@ export class BoardT3BridgeDaemon {
         count: items.length,
         kinds: items.map((i) => i.kind),
         ok: false,
-        error: err?.message || String(err),
+        error: (err as Error)?.message || String(err),
         preview: message.slice(0, 200),
       });
-      console.error(`[bridge] Failed ping for ${t3ThreadId}:`, err?.message || err);
+      console.error(`[bridge] Failed ping for ${t3ThreadId}:`, (err as Error)?.message || err);
     }
   }
 
-  _reconcileInboxWatchers() {
-    const needed = new Set();
+  private _reconcileInboxWatchers(): void {
+    const needed = new Set<string>();
     for (const rec of this.identities.values()) {
       if (!rec.muted && rec.profile) needed.add(rec.profile.toLowerCase());
     }
@@ -346,9 +403,9 @@ export class BoardT3BridgeDaemon {
     }
   }
 
-  _startInboxWatcher(profileLower) {
+  private _startInboxWatcher(profileLower: string): void {
     const abort = new AbortController();
-    const state = { abort, status: "connecting", lastCursor: null };
+    const state: InboxWatcherState = { abort, status: "connecting", lastCursor: null };
     this.inboxWatchers.set(profileLower, state);
 
     (async () => {
@@ -358,7 +415,7 @@ export class BoardT3BridgeDaemon {
         state.lastCursor = initial.cursor;
       } catch (err) {
         if (abort.signal.aborted) return;
-        console.error(`[bridge] inbox init poll failed for ${profileLower}:`, err?.message || err);
+        console.error(`[bridge] inbox init poll failed for ${profileLower}:`, (err as Error)?.message || err);
       }
 
       while (!abort.signal.aborted) {
@@ -367,7 +424,7 @@ export class BoardT3BridgeDaemon {
             state.lastCursor ? { after: state.lastCursor } : {},
             {
               signal: abort.signal,
-              onState: (s) => {
+              onState: (s: string) => {
                 state.status = s;
               },
             },
@@ -406,8 +463,6 @@ export class BoardT3BridgeDaemon {
               Array.isArray(rec.intermediateTaskIds) && rec.intermediateTaskIds.includes(item.thread);
             const reasons = Array.isArray(item.reasons) ? item.reasons : [];
             const explicitlyMentioned = reasons.includes("mention");
-            // For intermediate DAG tasks in leaf-wake mode, skip routine non-urgent replies/completions
-            // unless explicitly @mentioned or blocked/failed.
             if (isIntermediate && !isUrgent && !explicitlyMentioned) {
               continue;
             }
@@ -437,7 +492,7 @@ export class BoardT3BridgeDaemon {
               rec.coalesceMs ?? DEFAULT_COALESCE_MS,
             );
           }
-        } catch (err) {
+        } catch {
           if (abort.signal.aborted) break;
           state.status = "retrying";
           await new Promise((r) => setTimeout(r, 2000));
@@ -446,18 +501,18 @@ export class BoardT3BridgeDaemon {
     })();
   }
 
-  _startGlobalBoardWatcher() {
+  private _startGlobalBoardWatcher(): void {
     const abort = new AbortController();
     this.globalWatchAbort = abort;
 
     (async () => {
-      let lastCursor = null;
+      let lastCursor: string | null = null;
       try {
         const init = await this.board.rootBoard.poll({ all: false }, abort.signal);
         lastCursor = init.cursor;
       } catch (err) {
         if (!abort.signal.aborted) {
-          console.error("[bridge] global poll init failed:", err?.message || err);
+          console.error("[bridge] global poll init failed:", (err as Error)?.message || err);
         }
       }
 
@@ -467,7 +522,7 @@ export class BoardT3BridgeDaemon {
             lastCursor ? { after: lastCursor } : {},
             {
               signal: abort.signal,
-              onState: (s) => {
+              onState: (s: string) => {
                 this.globalWatchStatus = s;
               },
             },
@@ -476,7 +531,7 @@ export class BoardT3BridgeDaemon {
             if (ev.cursor) lastCursor = ev.cursor;
             await this._handleGlobalBoardEvent(ev);
           }
-        } catch (err) {
+        } catch {
           if (abort.signal.aborted) break;
           this.globalWatchStatus = "retrying";
           await new Promise((r) => setTimeout(r, 2000));
@@ -485,7 +540,7 @@ export class BoardT3BridgeDaemon {
     })();
   }
 
-  async _handleGlobalBoardEvent(ev) {
+  private async _handleGlobalBoardEvent(ev: any): Promise<void> {
     const msg = ev.message;
     if (!msg) return;
     const evType = String(ev.type || "");
@@ -493,22 +548,18 @@ export class BoardT3BridgeDaemon {
 
     const rootId = msg.re || msg.id;
     const taskState = msg.task?.state;
-    // Wake task creators only on terminal/attention states (not `ready`, which is for workers).
     const wakeStates = new Set(["completed", "failed", "blocked", "canceled"]);
     if (taskState && !wakeStates.has(taskState)) return;
 
     const actor = ev.actor || msg.by;
     const fromWho = authorOf({ ...msg, ...(ev.actor ? { author: ev.actor } : {}) });
 
-    // Wake task creator/watcher when a task they created finishes, blocks, or fails!
     for (const rec of this.identities.values()) {
       if (rec.muted) continue;
       if (!Array.isArray(rec.watchedTaskIds) || !rec.watchedTaskIds.includes(rootId)) continue;
       if (actorMatchesProfile(actor, rec.profile, this.board.localPrincipal)) continue;
 
       const isUrgent = taskState === "blocked" || taskState === "failed";
-      // In default `wakeOn: "leaf"` batch mode, skip routine completions of intermediate DAG prerequisites
-      // (still always wakes immediately if any intermediate task blocks, fails, or cancels!).
       if (
         taskState === "completed" &&
         Array.isArray(rec.intermediateTaskIds) &&
@@ -533,13 +584,13 @@ export class BoardT3BridgeDaemon {
     }
   }
 
-  _startLeaseAndT3EventSync() {
+  private _startLeaseAndT3EventSync(): void {
     this.leaseTimer = setInterval(async () => {
       const now = Date.now();
       for (const rec of this.identities.values()) {
         if (!Array.isArray(rec.claimedTaskIds) || rec.claimedTaskIds.length === 0) continue;
         for (const taskId of [...rec.claimedTaskIds]) {
-          const claim = this.board._getClaim(taskId, rec.profile);
+          const claim = this.board.getClaim(taskId, rec.profile);
           if (!claim) {
             rec.claimedTaskIds = rec.claimedTaskIds.filter((id) => id !== taskId);
             this._persistIdentities();
@@ -551,7 +602,7 @@ export class BoardT3BridgeDaemon {
               await this.board.settle({ action: "renew", id: taskId, profile: rec.profile });
               console.error(`[bridge] Auto-renewed lease for #${taskId} (${rec.profile})`);
             } catch (err) {
-              console.error(`[bridge] Lease renewal failed for #${taskId}:`, err?.message || err);
+              console.error(`[bridge] Lease renewal failed for #${taskId}:`, (err as Error)?.message || err);
             }
           }
         }
@@ -577,7 +628,7 @@ export class BoardT3BridgeDaemon {
         const status = event.status || event.outcome;
         if (status === "failed" || status === "cancelled" || status === "interrupted") {
           for (const taskId of [...rec.claimedTaskIds]) {
-            if (!this.board._getClaim(taskId, rec.profile)) continue;
+            if (!this.board.getClaim(taskId, rec.profile)) continue;
             try {
               await this.board.settle({
                 action: "fail",
@@ -597,23 +648,26 @@ export class BoardT3BridgeDaemon {
     this._startIdentityPruning();
   }
 
-  _startIdentityPruning() {
-    // Prune archived/settled/deleted T3 threads and idle watchers so SSE streams never grow unbounded.
+  private _startIdentityPruning(): void {
     const runSweep = () => {
       this.pruneStaleIdentities().catch((err) => {
-        console.error("[bridge] identity prune failed:", err?.message || err);
+        console.error("[bridge] identity prune failed:", (err as Error)?.message || err);
       });
     };
     setTimeout(runSweep, 30_000);
     this.pruneTimer = setInterval(runSweep, 5 * 60_000);
   }
 
-  async pruneStaleIdentities() {
+  async pruneStaleIdentities(): Promise<{
+    pruned: Array<{ threadId: string; profile: string }>;
+    muted: Array<{ threadId: string; profile: string }>;
+    remaining: number;
+  }> {
     const now = Date.now();
-    const IDLE_MUTE_MS = 24 * 60 * 60 * 1000; // 24h idle -> pause SSE watcher
-    const IDLE_DELETE_MS = 7 * 24 * 60 * 60 * 1000; // 7d idle -> remove record
-    const pruned = [];
-    const muted = [];
+    const IDLE_MUTE_MS = 24 * 60 * 60 * 1000;
+    const IDLE_DELETE_MS = 7 * 24 * 60 * 60 * 1000;
+    const pruned: Array<{ threadId: string; profile: string }> = [];
+    const muted: Array<{ threadId: string; profile: string }> = [];
     let changed = false;
 
     for (const [tid, rec] of Array.from(this.identities.entries())) {
@@ -621,25 +675,25 @@ export class BoardT3BridgeDaemon {
       if (hasClaims) continue;
 
       let shouldDelete = false;
-      // Check live T3 thread status when OAuth MCP client is available.
-      // Note: Do NOT prune on `t.settled === true` — T3 auto-settles subagent threads right after each turn
-      // even while they are actively listening on the Board! Only prune deleted or archived threads immediately.
       if (this.t3.getStatus().oauthConnected) {
         try {
-          const info = await this.t3.callMcpTool("t3_thread_read", { threadId: tid, limit: 1 });
+          const info = await this.t3.callMcpTool<{ thread?: { archived?: boolean } }>("t3_thread_read", {
+            threadId: tid,
+            limit: 1,
+          });
           const t = info?.thread;
           if (!t || t.archived === true) {
             shouldDelete = true;
           }
         } catch (err) {
-          const msg = String(err?.message || "");
+          const msg = String((err as Error)?.message || "");
           if (/thread_not_found|not found|no longer available|unknown thread|404/i.test(msg)) {
             shouldDelete = true;
           }
         }
       }
 
-      const lastMs = Date.parse(rec.lastSeenAt || rec.createdAt || 0) || 0;
+      const lastMs = Date.parse(rec.lastSeenAt || rec.createdAt || "") || 0;
       const idleMs = now - lastMs;
       if (!shouldDelete && idleMs > IDLE_DELETE_MS) {
         shouldDelete = true;
@@ -668,18 +722,18 @@ export class BoardT3BridgeDaemon {
     return { pruned, muted, remaining: this.identities.size };
   }
 
-  async _syncLeafWatchers() {
+  private async _syncLeafWatchers(): Promise<void> {
     const leafOwners = Array.from(this.identities.values()).filter(
       (rec) => Array.isArray(rec.leafModeTaskIds) && rec.leafModeTaskIds.length > 0,
     );
     if (leafOwners.length === 0) return;
 
-    let openTasks = [];
+    let openTasks: any[] = [];
     try {
       const page = await this.board.rootBoard.tasks.list({ state: "all", limit: 100 });
       openTasks = (page.tasks || [])
-        .map((t) => t.message || t)
-        .filter((m) => {
+        .map((t: any) => t.message || t)
+        .filter((m: any) => {
           const st = m?.task?.state;
           return st && !["completed", "canceled"].includes(st);
         });
@@ -687,7 +741,7 @@ export class BoardT3BridgeDaemon {
       return;
     }
 
-    const activePrereqs = new Set();
+    const activePrereqs = new Set<string>();
     for (const m of openTasks) {
       const deps = Array.isArray(m?.task?.needs) ? m.task.needs : [];
       for (const depId of deps) activePrereqs.add(depId);
@@ -708,13 +762,23 @@ export class BoardT3BridgeDaemon {
     if (changed) this._persistIdentities();
   }
 
-  _withAuthWarning(result) {
+  private _withAuthWarning<T>(result: T): T {
     const warning = this.t3.getStatus().authWarning;
     if (!warning || !result || typeof result !== "object") return result;
     return { ...result, authWarning: warning };
   }
 
-  getBridgeStatus() {
+  getBridgeStatus(): {
+    boardUrl: string;
+    boardInspectorUrl: string;
+    localHandle: string | null;
+    globalBoardStream: string;
+    inboxWatchers: Record<string, { status: string; lastCursor: string | null }>;
+    t3: BoardT3Status;
+    identities: IdentityRecord[];
+    heldClaims: Array<{ taskId: string; profile: string | null; until: string }>;
+    recentWakes: WakeEntry[];
+  } {
     return {
       boardUrl: BOARD_URL,
       boardInspectorUrl: BOARD_URL.replace(/\/api\/board$/, ""),
@@ -737,14 +801,12 @@ export class BoardT3BridgeDaemon {
     };
   }
 
-  async executeTool(name, args = {}, callerThreadId) {
+  async executeTool(name: string, args: Record<string, any> = {}, callerThreadId: string): Promise<any> {
     const caller = await this.resolveCaller(callerThreadId);
     const { profile, identity, mode: identityMode } = caller;
     const isMuteAction = name === "board_inbox" && args.action === "mute";
 
     identity.lastSeenAt = new Date().toISOString();
-    // Auto-unmute threads paused for 24h inactivity when they use the board again.
-    // Manual mute stays sticky until explicit `board_inbox(action: "unmute")`.
     if (identity.muted && identity.mutedReason === "idle" && !isMuteAction) {
       identity.muted = false;
       identity.mutedReason = null;
@@ -770,7 +832,6 @@ export class BoardT3BridgeDaemon {
 
       case "board_inbox": {
         if (args.action === "mute") {
-          if (!identity) throw new Error("Not bound to a T3 thread yet.");
           identity.muted = true;
           identity.mutedReason = "manual";
           this._persistIdentities();
@@ -778,7 +839,6 @@ export class BoardT3BridgeDaemon {
           return { ok: true, muted: true, mutedReason: "manual", profile };
         }
         if (args.action === "unmute") {
-          if (!identity) throw new Error("Not bound to a T3 thread yet.");
           identity.muted = false;
           identity.mutedReason = null;
           this._persistIdentities();
@@ -812,7 +872,7 @@ export class BoardT3BridgeDaemon {
 
       case "board_tasks": {
         const res = await this.board.tasks({ ...args, profile });
-        if (args.action === "create" && identity) {
+        if (args.action === "create") {
           const createdTasks = Array.isArray(res?.tasks)
             ? res.tasks
             : res?.task
@@ -820,19 +880,17 @@ export class BoardT3BridgeDaemon {
               : res?.id
                 ? [res]
                 : [];
-          const createdIds = createdTasks.map((t) => t.id).filter(Boolean);
+          const createdIds = createdTasks.map((t: any) => t.id).filter(Boolean) as string[];
           if (createdIds.length > 0) {
             identity.watchedTaskIds = Array.from(
               new Set([...(identity.watchedTaskIds || []), ...createdIds]),
             );
-            // When `wakeOn === "leaf"` is explicitly requested on a DAG batch, track batch IDs and mark
-            // prerequisites as intermediate so routine completions don't wake until leaf tasks finish.
             if (Array.isArray(args.batch) && args.batch.length > 1 && args.wakeOn === "leaf") {
               identity.leafModeTaskIds = Array.from(
                 new Set([...(identity.leafModeTaskIds || []), ...createdIds]),
               );
               const idSet = new Set(createdIds);
-              const intermediateIds = new Set();
+              const intermediateIds = new Set<string>();
               for (const t of createdTasks) {
                 const deps = Array.isArray(t?.task?.needs) ? t.task.needs : [];
                 for (const depId of deps) {
@@ -856,8 +914,8 @@ export class BoardT3BridgeDaemon {
 
       case "board_claim": {
         const res = await this.board.claim({ ...args, profile });
-        const claimedId = res?.id ?? res?.task?.id;
-        if (res?.claimed && claimedId && identity) {
+        const claimedId = (res?.id ?? (res?.task as any)?.id) as string | undefined;
+        if (res?.claimed && claimedId) {
           identity.claimedTaskIds = Array.from(
             new Set([...(identity.claimedTaskIds || []), claimedId]),
           );
@@ -867,8 +925,8 @@ export class BoardT3BridgeDaemon {
       }
 
       case "board_settle": {
-        const res = await this.board.settle({ ...args, profile });
-        if (["complete", "fail", "block", "release", "cancel"].includes(args.action) && args.id && identity) {
+        const res = await this.board.settle({ action: args.action, id: args.id, ...args, profile });
+        if (["complete", "fail", "block", "release", "cancel"].includes(args.action) && args.id) {
           identity.claimedTaskIds = (identity.claimedTaskIds || []).filter((id) => id !== args.id);
           this._persistIdentities();
         }
@@ -883,7 +941,7 @@ export class BoardT3BridgeDaemon {
     }
   }
 
-  async start() {
+  async start(): Promise<void> {
     ensureStateDir();
     if (fs.existsSync(PID_FILE)) {
       try {
@@ -907,7 +965,7 @@ export class BoardT3BridgeDaemon {
     this._reconcileInboxWatchers();
     this._startLeaseAndT3EventSync();
 
-    this.server = http.createServer(async (req, res) => {
+    const server = http.createServer(async (req, res) => {
       try {
         const u = new URL(req.url || "/", origin);
         if (req.method === "GET" && u.pathname === "/health") {
@@ -933,29 +991,30 @@ export class BoardT3BridgeDaemon {
         if (u.pathname === "/api/board" || u.pathname.startsWith("/api/board/")) {
           return await forwardWebHandler(this.board.rootBoard.fetch, origin, req, res);
         }
-        // Serve the built-in Vercel Board Inspector UI at http://127.0.0.1:4100/
-        return await forwardWebHandler(this.inspectorHandler, origin, req, res);
+        return await forwardWebHandler(this.inspectorHandler!, origin, req, res);
       } catch (err) {
-        const status = err?.status && Number.isInteger(err.status) ? err.status : 400;
+        const e = err as { status?: number; message?: string; code?: string; hint?: string };
+        const status = e?.status && Number.isInteger(e.status) ? e.status : 400;
         sendJson(res, status, {
           ok: false,
-          error: err?.message || String(err),
-          code: err?.code || undefined,
-          hint: err?.hint || undefined,
+          error: e?.message || String(err),
+          code: e?.code || undefined,
+          hint: e?.hint || undefined,
         });
       }
     });
+    this.server = server;
 
-    await new Promise((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(BRIDGE_PORT, BRIDGE_HOST, resolve);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(BRIDGE_PORT, BRIDGE_HOST, resolve);
     });
     const readyMsg = `Unified Board + Inspector + T3 Bridge listening on ${BRIDGE_URL} (T3 delivery: ${this.t3.getStatus().mode})`;
     appendLog(readyMsg);
     console.error(`[bridge] ${readyMsg}`);
   }
 
-  async stop() {
+  async stop(): Promise<void> {
     if (this.leaseTimer) clearInterval(this.leaseTimer);
     if (this.pruneTimer) clearInterval(this.pruneTimer);
     for (const bucket of this.pendingWakes.values()) {
@@ -986,15 +1045,15 @@ process.on("uncaughtException", (err) => {
   appendLog(`Uncaught exception: ${err?.stack || err}`);
 });
 process.on("unhandledRejection", (err) => {
-  appendLog(`Unhandled rejection: ${err?.stack || err}`);
+  appendLog(`Unhandled rejection: ${(err as Error)?.stack || err}`);
 });
-for (const sig of ["SIGINT", "SIGTERM"]) {
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
     daemon.stop().finally(() => process.exit(0));
   });
 }
 daemon.start().catch((err) => {
-  appendLog(`Fatal startup error: ${err?.stack || err}`);
+  appendLog(`Fatal startup error: ${(err as Error)?.stack || err}`);
   console.error("[bridge] Fatal startup error:", err);
   process.exit(1);
 });

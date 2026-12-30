@@ -1,4 +1,51 @@
-export function authorOf(message) {
+export interface CompactTask {
+  state: string;
+  owner?: string;
+  for?: string | null;
+  holder?: string;
+  until?: string;
+  needs?: string[];
+  result?: unknown;
+  reason?: unknown;
+  blocked?: unknown;
+}
+
+export interface SummarizedMessage {
+  id: string;
+  channel: string;
+  author: string;
+  createdAt: string;
+  text: string;
+  re?: string;
+  labels?: Record<string, string>;
+  attachments?: string[];
+  reactions?: Record<string, unknown>;
+  task?: CompactTask;
+  warning?: string;
+}
+
+export interface SummarizedThread {
+  message: SummarizedMessage | null;
+  replies: Array<SummarizedMessage | null>;
+  newestMessageId: string | null;
+  streamCursor?: string;
+  earlierReplies?: number;
+  schedules?: Array<{ id: string; text: string; nextAt: string | null }>;
+}
+
+export interface SummarizedInboxItem {
+  thread: string;
+  channel: string | null;
+  unread: number;
+  unreadFrom?: string;
+  reasons?: string[];
+  snoozedUntil?: string;
+  taskNews?: unknown;
+  root: SummarizedMessage | null;
+  last?: SummarizedMessage | null;
+}
+
+export function authorOf(message: any): string {
   if (!message) return "unknown";
   return message.author?.handle ?? message.by?.profile ?? message.by?.actor ?? "unknown";
 }
@@ -7,29 +54,31 @@ export function authorOf(message) {
  * Normalizes internal Board mention tokens like `@[local:user:pravi+lead-b]`
  * into readable `@pravi/lead-b` handles for consistent agent ergonomics.
  */
-export function normalizeMentions(text) {
-  if (typeof text !== "string" || !text.includes("@[")) return text;
+export function normalizeMentions(text: unknown): string {
+  if (typeof text !== "string" || !text.includes("@[")) return String(text ?? "");
   return text
-    .replace(/@\[board:client:([^\]]+)\]/g, (_, profile) => `@${profile}`)
-    .replace(/@\[local:user:([^\]+]+)(?:\+([^\]]+))?\]/g, (_, principal, profile) =>
+    .replace(/@\[board:client:([^\]]+)\]/g, (_, profile: string) => `@${profile}`)
+    .replace(/@\[local:user:([^\]+]+)(?:\+([^\]]+))?\]/g, (_, principal: string, profile?: string) =>
       profile ? `@${principal}/${profile}` : `@${principal}`,
     );
 }
 
-function cleanLabels(labels, hasTask) {
+function cleanLabels(
+  labels: Record<string, string> | undefined,
+  hasTask: boolean,
+): Record<string, string> | undefined {
   if (!labels || typeof labels !== "object") return undefined;
-  const out = {};
+  const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(labels)) {
-    // Strip redundant board.task label when `task.state` is already present.
     if (hasTask && k === "board.task") continue;
     out[k] = v;
   }
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function compactTask(task) {
+function compactTask(task: any): CompactTask | undefined {
   if (!task) return undefined;
-  const out = { state: task.state };
+  const out: CompactTask = { state: task.state };
   if (task.owner) out.owner = task.owner;
   if (task.for) out.for = task.for;
   if (task.claim?.actor) out.holder = task.claim.actor;
@@ -42,13 +91,13 @@ function compactTask(task) {
 }
 
 /**
- * Matches Vercel's official `@eve/board` compact `summarize(message)` output shape,
+ * Matches Vercel's compact `summarize(message)` output shape,
  * omitting empty arrays/objects/nulls and redundant task labels to keep agent context lean.
  */
-export function summarizeMessage(message) {
+export function summarizeMessage(message: any): SummarizedMessage | null {
   if (!message) return null;
   const hasTask = message.task !== undefined;
-  const out = {
+  const out: SummarizedMessage = {
     id: message.id,
     channel: message.channel,
     author: authorOf(message),
@@ -59,7 +108,7 @@ export function summarizeMessage(message) {
   const labels = cleanLabels(message.labels, hasTask);
   if (labels) out.labels = labels;
   if (Array.isArray(message.attachments) && message.attachments.length > 0) {
-    out.attachments = message.attachments.map((a) => a.name);
+    out.attachments = message.attachments.map((a: any) => a.name);
   }
   if (message.reactions && Object.keys(message.reactions).length > 0) {
     out.reactions = message.reactions;
@@ -71,10 +120,13 @@ export function summarizeMessage(message) {
 /**
  * Ultra-lean mutation response for `board_settle` (no echoing full task prose/labels).
  */
-export function summarizeTaskMutation(message, extra = {}) {
+export function summarizeTaskMutation(
+  message: any,
+  extra: Record<string, unknown> = {},
+): Record<string, unknown> {
   if (!message) return { ok: true, ...extra };
   const t = message.task || {};
-  const out = {
+  const out: Record<string, unknown> = {
     id: message.id,
     state: t.state ?? null,
     ...extra,
@@ -92,7 +144,7 @@ export function summarizeTaskMutation(message, extra = {}) {
 /**
  * Flat, lean response for `board_claim` (avoids nested `task.task.state` duplication).
  */
-export function summarizeClaimedTask(message, until) {
+export function summarizeClaimedTask(message: any, until?: string): Record<string, unknown> {
   if (!message) return { claimed: false, task: null };
   const t = message.task || {};
   const labels = cleanLabels(message.labels, true);
@@ -109,10 +161,11 @@ export function summarizeClaimedTask(message, until) {
   };
 }
 
-export function summarizeWritten(message) {
+export function summarizeWritten(message: any): SummarizedMessage | null {
   const out = summarizeMessage(message);
+  if (!out) return null;
   const unresolved = Array.isArray(message?.mentions)
-    ? message.mentions.filter((m) => m.actor === null).map((m) => m.written)
+    ? message.mentions.filter((m: any) => m.actor === null).map((m: any) => m.written)
     : [];
   if (unresolved.length > 0) {
     out.warning = `${unresolved.join(", ")} matched no one on the board, so it stayed plain text and notified no one.`;
@@ -120,7 +173,7 @@ export function summarizeWritten(message) {
   return out;
 }
 
-export function summarizeThread(thread, latestLimit) {
+export function summarizeThread(thread: any, latestLimit?: number): SummarizedThread {
   const allReplies = Array.isArray(thread.replies) ? thread.replies : [];
   const slice =
     latestLimit && allReplies.length > latestLimit
@@ -128,7 +181,7 @@ export function summarizeThread(thread, latestLimit) {
       : allReplies;
   const earlierReplies = allReplies.length - slice.length;
   const newestMessageId = slice.length > 0 ? slice[slice.length - 1].id : thread.message?.id ?? null;
-  const out = {
+  const out: SummarizedThread = {
     message: summarizeMessage(thread.message),
     replies: slice.map(summarizeMessage),
     newestMessageId,
@@ -136,7 +189,7 @@ export function summarizeThread(thread, latestLimit) {
   };
   if (earlierReplies > 0) out.earlierReplies = earlierReplies;
   if (Array.isArray(thread.schedules) && thread.schedules.length > 0) {
-    out.schedules = thread.schedules.map((s) => ({
+    out.schedules = thread.schedules.map((s: any) => ({
       id: s.id,
       text: s.text,
       nextAt: s.nextAt ?? s.at ?? null,
@@ -145,8 +198,8 @@ export function summarizeThread(thread, latestLimit) {
   return out;
 }
 
-export function summarizeThreadSummary(summary) {
-  const out = {
+export function summarizeThreadSummary(summary: any): Record<string, unknown> {
+  const out: Record<string, unknown> = {
     message: summarizeMessage(summary.message),
     replies: summary.replies ?? 0,
   };
@@ -154,7 +207,7 @@ export function summarizeThreadSummary(summary) {
   return out;
 }
 
-export function summarizeTaskSummary(summary, compact = false) {
+export function summarizeTaskSummary(summary: any, compact = false): Record<string, unknown> {
   const msg = summarizeMessage(summary.message);
   if (compact && msg) {
     const snippet =
@@ -178,8 +231,8 @@ export function summarizeTaskSummary(summary, compact = false) {
   };
 }
 
-export function summarizeInboxItem(item) {
-  const out = {
+export function summarizeInboxItem(item: any): SummarizedInboxItem {
+  const out: SummarizedInboxItem = {
     thread: item.thread,
     channel: item.first?.channel ?? null,
     unread: item.unread ?? 0,
@@ -192,16 +245,5 @@ export function summarizeInboxItem(item) {
   if (item.last && item.last.id !== item.first?.id) {
     out.last = summarizeMessage(item.last);
   }
-  return out;
-}
-
-export function summarizeEvent(ev) {
-  const out = {
-    cursor: ev.cursor,
-    type: ev.type,
-    createdAt: ev.createdAt,
-  };
-  if (ev.actor) out.actor = ev.actor.handle ?? ev.actor.id;
-  if (ev.message) out.message = summarizeMessage(ev.message);
   return out;
 }

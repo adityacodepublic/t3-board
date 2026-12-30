@@ -1,6 +1,6 @@
 import { board } from "@vercel/board";
 import { local } from "@vercel/board/backend-local";
-import { BOARD_DIR, readJsonFile, writeJsonFile } from "./config.mjs";
+import { BOARD_DIR, readJsonFile, writeJsonFile } from "./config.ts";
 import {
   summarizeClaimedTask,
   summarizeInboxItem,
@@ -10,27 +10,130 @@ import {
   summarizeThread,
   summarizeThreadSummary,
   summarizeWritten,
-} from "./summarizers.mjs";
+} from "./summarizers.ts";
 
 const CLAIMS_FILE = "claims.json";
 
+export interface HeldClaim {
+  taskId: string;
+  profile: string | null;
+  epoch: number;
+  token: string;
+  until: string;
+  savedAt: string;
+}
+
+export interface BoardReadArgs {
+  messageId?: string;
+  channel?: string;
+  label?: string[];
+  by?: string;
+  text?: string;
+  mentions?: string;
+  after?: string;
+  before?: string;
+  limit?: number;
+  profile?: string;
+}
+
+export interface BoardPostArgs {
+  action?: "post" | "react" | "label";
+  channel?: string;
+  messageId?: string;
+  text?: string;
+  labels?: Record<string, string>;
+  ifLatestMessageId?: string;
+  idempotencyKey?: string;
+  emoji?: string;
+  remove?: boolean;
+  set?: Record<string, string>;
+  unset?: string[];
+  if?: Record<string, string | null>;
+  profile?: string;
+}
+
+export interface BoardInboxArgs {
+  action?: string;
+  unread?: boolean;
+  read?: boolean;
+  snoozed?: boolean;
+  label?: Record<string, string>;
+  limit?: number;
+  before?: string;
+  messageId?: string;
+  channel?: string;
+  thread?: string;
+  until?: string | null;
+  profile?: string;
+}
+
+export interface BoardTasksArgs {
+  action?: "list" | "create";
+  channel?: string;
+  state?: string;
+  label?: string[];
+  owner?: string;
+  for?: string | null;
+  needs?: string[];
+  limit?: number;
+  latest?: boolean;
+  compact?: boolean;
+  text?: string;
+  re?: string;
+  labels?: Record<string, string>;
+  claim?: boolean;
+  lease?: number;
+  batch?: Array<{
+    key?: string;
+    text: string;
+    labels?: Record<string, string>;
+    needs?: Array<string | { key: string }>;
+    for?: string | null;
+  }>;
+  profile?: string;
+}
+
+export interface BoardClaimArgs {
+  id?: string;
+  channel?: string;
+  label?: Record<string, string>;
+  lease?: number;
+  profile?: string;
+}
+
+export interface BoardSettleArgs {
+  action: string;
+  id: string;
+  result?: string;
+  reason?: string;
+  kind?: string;
+  lease?: number;
+  actor?: string | null;
+  needs?: string[];
+  profile?: string;
+}
+
 export class LocalBoardOps {
+  backend: ReturnType<typeof local>;
+  rootBoard: any;
+  claims: Record<string, HeldClaim>;
+  localHandle: string | null = null;
+  localPrincipal: string | null = null;
+
   constructor() {
     // Run @vercel/board's local SQLite backend directly in-process (zero external HTTP hops, zero cloud risk).
     this.backend = local({ dir: BOARD_DIR });
     this.rootBoard = board({ backend: this.backend, basePath: "/api/board" });
-    this.claims = readJsonFile(CLAIMS_FILE, {});
-    this.localHandle = null;
-    this.localPrincipal = null;
+    this.claims = readJsonFile<Record<string, HeldClaim>>(CLAIMS_FILE, {});
   }
 
-  async close() {
+  async close(): Promise<void> {
     try {
       await this.backend?.close();
     } catch {}
   }
 
-  async verifyLocalOnly() {
+  async verifyLocalOnly(): Promise<{ actor: string; handle: string; principal: string }> {
     const me = await this.rootBoard.me();
     const actor = String(me.actor || "");
     if (!actor.startsWith("board:client") && !actor.startsWith("local:")) {
@@ -43,7 +146,7 @@ export class LocalBoardOps {
     return me;
   }
 
-  mentionForProfile(profile) {
+  mentionForProfile(profile?: string): string {
     const clean = String(profile || "").trim();
     if (!clean) return `@${this.localHandle || "client"}`;
     if (clean.startsWith("@")) return clean;
@@ -54,19 +157,23 @@ export class LocalBoardOps {
     return `@${this.localHandle}/${clean}`;
   }
 
-  forProfile(profile) {
+  forProfile(profile?: string): any {
     if (!profile) return this.rootBoard;
     const clean = String(profile).trim();
     if (!clean) return this.rootBoard;
     return this.rootBoard.as(clean);
   }
 
-  _claimKey(taskId, profile) {
+  private _claimKey(taskId: string, profile?: string): string {
     const p = profile ? String(profile).trim().toLowerCase() : "__user__";
     return `${taskId}::${p}`;
   }
 
-  _saveClaim(taskId, profile, claim) {
+  private _saveClaim(
+    taskId: string,
+    profile: string | undefined,
+    claim: { epoch: number; token: string; until: string },
+  ): void {
     this.claims[this._claimKey(taskId, profile)] = {
       taskId,
       profile: profile || null,
@@ -78,11 +185,11 @@ export class LocalBoardOps {
     writeJsonFile(CLAIMS_FILE, this.claims);
   }
 
-  _getClaim(taskId, profile) {
+  getClaim(taskId: string, profile?: string): HeldClaim | null {
     return this.claims[this._claimKey(taskId, profile)] || null;
   }
 
-  _deleteClaim(taskId, profile) {
+  private _deleteClaim(taskId: string, profile?: string): void {
     const key = this._claimKey(taskId, profile);
     if (key in this.claims) {
       delete this.claims[key];
@@ -90,12 +197,22 @@ export class LocalBoardOps {
     }
   }
 
-  getAllHeldClaims() {
+  getAllHeldClaims(): HeldClaim[] {
     return Object.values(this.claims);
   }
 
-  async read({ messageId, channel, label, by, text, mentions, after, before, limit, profile } = {}) {
-    // 1. Read a specific thread by any message ID in it.
+  async read({
+    messageId,
+    channel,
+    label,
+    by,
+    text,
+    mentions,
+    after,
+    before,
+    limit,
+    profile,
+  }: BoardReadArgs = {}): Promise<any> {
     if (messageId) {
       const cap = limit ?? 50;
       const thread = await this.rootBoard.thread(messageId, {
@@ -104,7 +221,6 @@ export class LocalBoardOps {
       });
       return summarizeThread(thread, cap);
     }
-    // 2. List threads in a channel or prefix (`work/`).
     if (channel) {
       const page = await this.rootBoard.threads({
         channel,
@@ -122,7 +238,6 @@ export class LocalBoardOps {
         threads: page.threads.map(summarizeThreadSummary),
       };
     }
-    // 3. Discovery mode (no messageId/channel): return my identity, channels, and actors in one lean call.
     const [me, channelsPage, actorsPage] = await Promise.all([
       this.forProfile(profile).me(),
       this.rootBoard.channels({ limit: 100 }),
@@ -135,12 +250,12 @@ export class LocalBoardOps {
         profile: me.profile ?? profile ?? me.handle,
         mention: `@${me.handle}`,
       },
-      channels: (channelsPage.channels || []).map((c) => ({
+      channels: (channelsPage.channels || []).map((c: any) => ({
         path: c.path,
         ...(c.threads !== undefined ? { threads: c.threads } : {}),
         ...(c.messages !== undefined ? { messages: c.messages } : {}),
       })),
-      actors: (actorsPage.actors || []).map((a) => ({
+      actors: (actorsPage.actors || []).map((a: any) => ({
         handle: a.handle,
         mention: `@${a.handle}`,
         profile: a.handle?.includes("/") ? a.handle.split("/").slice(1).join("/") : a.handle,
@@ -164,7 +279,7 @@ export class LocalBoardOps {
     unset,
     if: labelIf,
     profile,
-  }) {
+  }: BoardPostArgs): Promise<any> {
     const client = this.forProfile(profile);
     if (action === "react") {
       if (!messageId || !emoji) {
@@ -215,7 +330,20 @@ export class LocalBoardOps {
     return summarizeWritten(msg);
   }
 
-  async inbox({ action = "list", unread, read, snoozed, label, limit, before, messageId, channel, thread, until, profile } = {}) {
+  async inbox({
+    action = "list",
+    unread,
+    read,
+    snoozed,
+    label,
+    limit,
+    before,
+    messageId,
+    channel,
+    thread,
+    until,
+    profile,
+  }: BoardInboxArgs = {}): Promise<any> {
     const box = this.forProfile(profile).inbox;
     switch (action) {
       case "list": {
@@ -281,7 +409,7 @@ export class LocalBoardOps {
     lease,
     batch,
     profile,
-  } = {}) {
+  }: BoardTasksArgs = {}): Promise<any> {
     if (action === "list") {
       const page = await this.rootBoard.tasks.list({
         ...(channel ? { channel } : {}),
@@ -295,7 +423,7 @@ export class LocalBoardOps {
       });
       return {
         streamCursor: page.cursor,
-        tasks: (page.tasks || []).map((t) => summarizeTaskSummary(t, Boolean(compact))),
+        tasks: (page.tasks || []).map((t: any) => summarizeTaskSummary(t, Boolean(compact))),
       };
     }
 
@@ -350,9 +478,9 @@ export class LocalBoardOps {
     throw new Error(`Unknown board_tasks action: ${action}`);
   }
 
-  async claim({ id, channel, label, lease, profile }) {
+  async claim({ id, channel, label, lease, profile }: BoardClaimArgs): Promise<Record<string, unknown>> {
     const client = this.forProfile(profile);
-    let claimed;
+    let claimed: any;
     if (id) {
       claimed = await client.tasks.claim(id, { ...(lease ? { lease } : {}) });
     } else if (channel) {
@@ -369,9 +497,19 @@ export class LocalBoardOps {
     return summarizeClaimedTask(claimed.task, claimed.until);
   }
 
-  async settle({ action, id, result, reason, kind, lease, actor, needs, profile }) {
+  async settle({
+    action,
+    id,
+    result,
+    reason,
+    kind,
+    lease,
+    actor,
+    needs,
+    profile,
+  }: BoardSettleArgs): Promise<Record<string, unknown>> {
     const client = this.forProfile(profile);
-    const heldProof = this._getClaim(id, profile);
+    const heldProof = this.getClaim(id, profile);
 
     const requireHeld = () => {
       if (!heldProof) {

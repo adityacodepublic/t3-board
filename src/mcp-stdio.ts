@@ -1,23 +1,17 @@
-import { execFile, spawn } from "node:child_process";
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
+import { ensureService } from "@gitcodepublic/t3-hub";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { BRIDGE_URL, ROOT_DIR } from "./config.mjs";
-import { registerMcpSkills, SKILLS_EXTENSION_ID } from "./mcp-skills.mjs";
-
-const execFileAsync = promisify(execFile);
-const WINDOWS_TASK_NAME = "T3BoardBridge";
+import { BRIDGE_URL, ROOT_DIR } from "./config.ts";
+import { SKILLS_EXTENSION_ID, registerMcpSkills } from "./mcp-skills.ts";
 
 // Injected automatically per thread by T3 Code v0.1.18+ CommandRelay (permanent, non-spoofable).
 const CALLER_THREAD_ID = String(process.env.T3CODE_THREAD_ID || "").trim();
 
-let startingBridgePromise = null;
+let startingBridgePromise: Promise<boolean> | null = null;
 
-async function isBridgeHealthy() {
+async function isBridgeHealthy(): Promise<boolean> {
   try {
     const res = await fetch(`${BRIDGE_URL}/health`, { signal: AbortSignal.timeout(1000) });
     return res.ok;
@@ -26,92 +20,12 @@ async function isBridgeHealthy() {
   }
 }
 
-function buildScheduledTaskXml(vbsPath) {
-  const escaped = vbsPath.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  return `\uFEFF<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <RegistrationInfo>
-    <Description>Local T3 Code and Vercel Board unified daemon (on-demand).</Description>
-  </RegistrationInfo>
-  <Triggers />
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
-    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>true</Hidden>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>7</Priority>
-  </Settings>
-  <Actions Context="Author">
-    <Exec>
-      <Command>wscript.exe</Command>
-      <Arguments>"${escaped}"</Arguments>
-    </Exec>
-  </Actions>
-</Task>`;
-}
-
-async function launchDaemonOutsideJob() {
-  const daemonPath = path.join(ROOT_DIR, "src", "bridge-daemon.mjs");
-  if (process.platform === "win32") {
-    const vbsPath = path.join(ROOT_DIR, "src", "launch-hidden.vbs");
-    // Launch via Windows Task Scheduler (with battery execution allowed) so the daemon runs
-    // completely outside T3 Code's Windows Kill Job Object.
-    try {
-      let needsCreate = true;
-      try {
-        const { stdout } = await execFileAsync(
-          "schtasks.exe",
-          ["/Query", "/TN", WINDOWS_TASK_NAME, "/XML"],
-          { windowsHide: true, timeout: 4000 },
-        );
-        if (stdout.includes("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>")) {
-          needsCreate = false;
-        }
-      } catch {}
-      if (needsCreate) {
-        const tmpXml = path.join(os.tmpdir(), `t3-board-task-${process.pid}.xml`);
-        fs.writeFileSync(tmpXml, buildScheduledTaskXml(vbsPath), "utf16le");
-        try {
-          await execFileAsync(
-            "schtasks.exe",
-            ["/Create", "/TN", WINDOWS_TASK_NAME, "/XML", tmpXml, "/F"],
-            { windowsHide: true, timeout: 6000 },
-          );
-        } finally {
-          try {
-            fs.unlinkSync(tmpXml);
-          } catch {}
-        }
-      }
-      await execFileAsync("schtasks.exe", ["/Run", "/TN", WINDOWS_TASK_NAME], {
-        windowsHide: true,
-        timeout: 4000,
-      });
-      return;
-    } catch {}
-  }
-
-  // Non-Windows (or fallback if Task Scheduler is unavailable).
-  const child = spawn(process.execPath, [daemonPath], {
-    cwd: ROOT_DIR,
-    detached: true,
-    stdio: "ignore",
-    windowsHide: true,
-  });
-  child.unref();
-}
-
-async function ensureBridgeRunning() {
+async function ensureBridgeRunning(): Promise<boolean> {
   if (await isBridgeHealthy()) return true;
   if (!startingBridgePromise) {
     startingBridgePromise = (async () => {
-      await launchDaemonOutsideJob();
+      const daemonPath = path.join(ROOT_DIR, "dist", "bridge-daemon.js");
+      await ensureService(daemonPath, { id: "t3-board", cwd: ROOT_DIR });
       const deadline = Date.now() + 15_000;
       while (Date.now() < deadline) {
         if (await isBridgeHealthy()) return true;
@@ -127,7 +41,7 @@ async function ensureBridgeRunning() {
 
 const identityNote = "Your identity binds automatically to your T3 thread.";
 
-async function postToolToDaemon(name, args) {
+async function postToolToDaemon(name: string, args: Record<string, unknown>): Promise<Response> {
   return fetch(`${BRIDGE_URL}/api/tool`, {
     method: "POST",
     headers: {
@@ -138,21 +52,26 @@ async function postToolToDaemon(name, args) {
   });
 }
 
-async function invokeDaemon(name, args) {
-  let res;
+async function invokeDaemon(name: string, args: Record<string, unknown>): Promise<unknown> {
+  let res: Response;
   try {
     res = await postToolToDaemon(name, args);
   } catch (err) {
-    // Lazy self-bootstrapping: if the local stack isn't running yet, start it automatically outside T3's job object.
     const started = await ensureBridgeRunning();
     if (!started) {
       throw new Error(
-        `Local T3-Board daemon could not auto-start at ${BRIDGE_URL}. Start it manually with: node src/bridge-daemon.mjs (cause: ${err?.message || err})`,
+        `Local T3-Board daemon could not auto-start at ${BRIDGE_URL}. Start it manually with: npm start (cause: ${(err as Error)?.message || err})`,
       );
     }
     res = await postToolToDaemon(name, args);
   }
-  const data = await res.json();
+  const data = (await res.json()) as {
+    ok?: boolean;
+    result?: unknown;
+    error?: string;
+    code?: string;
+    hint?: string;
+  };
   if (!data.ok) {
     const hint = data.hint ? `\nHint: ${data.hint}` : "";
     const code = data.code ? `[${data.code}] ` : "";
@@ -161,17 +80,17 @@ async function invokeDaemon(name, args) {
   return data.result;
 }
 
-function wrap(name) {
-  return async (args) => {
+function wrap(name: string) {
+  return async (args: Record<string, unknown>) => {
     try {
       const result = await invokeDaemon(name, args);
       return {
-        content: [{ type: "text", text: JSON.stringify(result) }],
+        content: [{ type: "text" as const, text: JSON.stringify(result) }],
       };
     } catch (err) {
       return {
         isError: true,
-        content: [{ type: "text", text: err?.message || String(err) }],
+        content: [{ type: "text" as const, text: (err as Error)?.message || String(err) }],
       };
     }
   };

@@ -1,4 +1,9 @@
 import {
+  type SendToThreadInput,
+  type SendToThreadResult,
+  type StartT3AuthResult,
+  type T3ClientStatus,
+  type Unsubscribe,
   callT3,
   getHubStatus,
   sendToThread as hubSendToThread,
@@ -6,31 +11,51 @@ import {
   useT3Event,
 } from "@gitcodepublic/t3-hub";
 
+export interface T3MilestonePayload {
+  type?: string;
+  threadId?: string;
+  status?: string;
+  outcome?: string;
+  [key: string]: unknown;
+}
+
+export interface BoardT3Status extends Omit<Partial<T3ClientStatus>, "authStatus"> {
+  mode: "mcp-oauth" | "cli-fallback";
+  oauthConnected: boolean;
+  authStatus: T3ClientStatus["authStatus"] | "unknown";
+  authWarning: string | null;
+  eventStreamStatus: string;
+  hubUrl?: string;
+  hubError?: string;
+  viaHub: true;
+}
+
 /**
  * Thin adapter delegating all T3 OAuth, MCP tool calls, sendToThread, and live
  * milestone events to the shared `@gitcodepublic/t3-hub` daemon.
  */
 export class LocalT3Client {
+  private eventListeners = new Set<(event: T3MilestonePayload) => unknown>();
+  private unsubscribeEvents: Unsubscribe | null = null;
+  private statusTimer: ReturnType<typeof setInterval> | null = null;
+  private cachedStatus: BoardT3Status = {
+    mcpUrl: undefined,
+    mode: "cli-fallback",
+    oauthConnected: false,
+    authStatus: "unknown",
+    oauthExpiresAt: null,
+    expiresInDays: null,
+    authWarning: null,
+    eventStreamStatus: "connecting",
+    pendingOAuthUrl: null,
+    viaHub: true,
+  };
+
   constructor() {
-    this.eventListeners = new Set();
-    this.unsubscribeEvents = null;
-    this.statusTimer = null;
-    this.cachedStatus = {
-      mcpUrl: null,
-      mode: "cli-fallback",
-      oauthConnected: false,
-      authStatus: "unknown",
-      oauthExpiresAt: null,
-      expiresInDays: null,
-      authWarning: null,
-      eventStreamStatus: "connecting",
-      pendingOAuthUrl: null,
-      viaHub: true,
-    };
     this._refreshStatus().catch(() => {});
   }
 
-  async _refreshStatus() {
+  private async _refreshStatus(): Promise<BoardT3Status> {
     try {
       const hub = await getHubStatus();
       if (hub?.t3) {
@@ -44,32 +69,35 @@ export class LocalT3Client {
       this.cachedStatus = {
         ...this.cachedStatus,
         eventStreamStatus: "retrying",
-        hubError: err?.message || String(err),
+        hubError: (err as Error)?.message || String(err),
         viaHub: true,
       };
     }
     return this.cachedStatus;
   }
 
-  getStatus() {
+  getStatus(): BoardT3Status {
     return this.cachedStatus;
   }
 
-  async startLocalOAuth() {
+  async startLocalOAuth(): Promise<StartT3AuthResult> {
     const out = await startT3Auth();
     await this._refreshStatus();
     return out;
   }
 
-  async resetConnection() {
+  async resetConnection(): Promise<void> {
     await this._refreshStatus();
   }
 
-  async callMcpTool(name, args = {}) {
+  async callMcpTool<T = Record<string, any>>(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<T | null> {
     try {
-      return await callT3(name, args);
+      return await callT3<T>(name, args);
     } catch (err) {
-      const msg = String(err?.message || "");
+      const msg = String((err as Error)?.message || "");
       if (/oauth is not connected|401|unauthorized/i.test(msg)) {
         await this._refreshStatus();
         return null;
@@ -78,26 +106,31 @@ export class LocalT3Client {
     }
   }
 
-  async sendToThread({ threadId, message, mode = "auto", clientRequestId }) {
+  async sendToThread({
+    threadId,
+    message,
+    mode = "auto",
+    clientRequestId,
+  }: SendToThreadInput): Promise<SendToThreadResult> {
     const res = await hubSendToThread({ threadId, message, mode, clientRequestId });
     return {
       delivered: Boolean(res?.delivered ?? true),
-      via: res?.via || "t3-hub",
+      via: res?.via || "mcp-oauth",
       result: res?.result ?? res,
     };
   }
 
-  onMilestone(fn) {
+  onMilestone(fn: (event: T3MilestonePayload) => unknown): Unsubscribe {
     this.eventListeners.add(fn);
     return () => this.eventListeners.delete(fn);
   }
 
-  startEventStream() {
+  startEventStream(): void {
     if (this.unsubscribeEvents) return;
-    this.unsubscribeEvents = useT3Event(
+    this.unsubscribeEvents = useT3Event<T3MilestonePayload>(
       ["thread.run_settled", "thread.needs_input"],
       async (data, envelope) => {
-        const event =
+        const event: T3MilestonePayload =
           data && typeof data === "object"
             ? { type: envelope?.type || data.type, ...data }
             : { type: envelope?.type, data };
@@ -105,7 +138,7 @@ export class LocalT3Client {
           try {
             await fn(event);
           } catch (err) {
-            console.error("[t3-client] milestone listener error:", err?.message || err);
+            console.error("[t3-client] milestone listener error:", (err as Error)?.message || err);
           }
         }
       },
@@ -119,7 +152,7 @@ export class LocalT3Client {
     this._refreshStatus().catch(() => {});
   }
 
-  stopEventStream() {
+  stopEventStream(): void {
     if (this.unsubscribeEvents) {
       this.unsubscribeEvents();
       this.unsubscribeEvents = null;

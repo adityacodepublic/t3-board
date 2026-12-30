@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
@@ -10,7 +11,7 @@ export const SKILLS_ROOT = path.resolve(__dirname, "..", "skills");
 export const SKILLS_EXTENSION_ID = "io.modelcontextprotocol/skills";
 
 const DEFAULT_TTL_MS = 300_000;
-const MIME_BY_EXT = {
+const MIME_BY_EXT: Record<string, string> = {
   ".md": "text/markdown",
   ".mdx": "text/markdown",
   ".txt": "text/plain",
@@ -24,48 +25,80 @@ const MIME_BY_EXT = {
   ".sh": "text/x-shellscript",
 };
 
-function mimeTypeFor(filePath) {
+export interface SkillFrontmatter {
+  name: string;
+  description: string;
+  [key: string]: string | number | boolean;
+}
+
+export interface SkillFileEntry {
+  uri: string;
+  abs: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  digest: string;
+}
+
+export interface SkillEntry {
+  uri: string;
+  frontmatter: SkillFrontmatter;
+  resources: Array<{ uri: string; digest: string; size: number }>;
+}
+
+export interface SkillDirResource {
+  uri: string;
+  name: string;
+  mimeType: string;
+}
+
+export interface SkillsCatalog {
+  skills: Map<string, SkillEntry>;
+  files: Map<string, SkillFileEntry>;
+  dirs: Map<string, SkillDirResource[]>;
+}
+
+function mimeTypeFor(filePath: string): string {
   return MIME_BY_EXT[path.extname(filePath).toLowerCase()] || "text/plain";
 }
 
-function sha256Digest(buf) {
+function sha256Digest(buf: Buffer): string {
   return `sha256:${crypto.createHash("sha256").update(buf).digest("hex")}`;
 }
 
-/**
- * Minimal, faithful YAML frontmatter parser for Agent Skills SKILL.md files.
- * Parses standard scalar key: value pairs (including quoted strings) verbatim.
- */
-function parseFrontmatter(markdownText) {
+function parseFrontmatter(markdownText: string): SkillFrontmatter | null {
   const m = markdownText.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!m) return null;
-  const fm = {};
+  const fm: Record<string, string | number | boolean> = {};
   for (const rawLine of m[1].split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const colonIdx = line.indexOf(":");
     if (colonIdx <= 0) continue;
     const key = line.slice(0, colonIdx).trim();
-    let val = line.slice(colonIdx + 1).trim();
+    const rawVal = line.slice(colonIdx + 1).trim();
+    let val: string | number | boolean = rawVal;
     if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
+      (rawVal.startsWith('"') && rawVal.endsWith('"')) ||
+      (rawVal.startsWith("'") && rawVal.endsWith("'"))
     ) {
-      val = val.slice(1, -1);
-    } else if (val === "true") {
+      val = rawVal.slice(1, -1);
+    } else if (rawVal === "true") {
       val = true;
-    } else if (val === "false") {
+    } else if (rawVal === "false") {
       val = false;
-    } else if (/^-?\d+(\.\d+)?$/.test(val)) {
-      val = Number(val);
+    } else if (/^-?\d+(\.\d+)?$/.test(rawVal)) {
+      val = Number(rawVal);
     }
     fm[key] = val;
   }
-  return typeof fm.name === "string" && typeof fm.description === "string" ? fm : null;
+  return typeof fm.name === "string" && typeof fm.description === "string"
+    ? (fm as SkillFrontmatter)
+    : null;
 }
 
-function walkFiles(dir, relPrefix = "") {
-  const files = [];
+function walkFiles(dir: string, relPrefix = ""): Array<{ abs: string; rel: string; name: string }> {
+  const files: Array<{ abs: string; rel: string; name: string }> = [];
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
@@ -81,15 +114,12 @@ function walkFiles(dir, relPrefix = "") {
 }
 
 /**
- * Loads all Agent Skills under SKILLS_ROOT into a SEP-2640 catalog:
- * - `skills`: Map<skillMdUri, SkillEntry>
- * - `files`: Map<fileUri, { uri, abs, name, mimeType, size, digest }>
- * - `dirs`: Map<dirUri, Array<Resource>>  (direct children, no trailing slash on dirUri)
+ * Loads all Agent Skills under SKILLS_ROOT into a SEP-2640 catalog.
  */
-export function loadSkillsCatalog(rootDir = SKILLS_ROOT) {
-  const skills = new Map();
-  const files = new Map();
-  const dirs = new Map();
+export function loadSkillsCatalog(rootDir = SKILLS_ROOT): SkillsCatalog {
+  const skills = new Map<string, SkillEntry>();
+  const files = new Map<string, SkillFileEntry>();
+  const dirs = new Map<string, SkillDirResource[]>();
 
   if (!fs.existsSync(rootDir)) {
     return { skills, files, dirs };
@@ -109,13 +139,12 @@ export function loadSkillsCatalog(rootDir = SKILLS_ROOT) {
     const frontmatter = parseFrontmatter(rawSkillMd.toString("utf8"));
     if (!frontmatter) continue;
 
-    // SEP-2640 requires the final <skill-path> segment of uri to match frontmatter.name.
     const skillPath = frontmatter.name;
     const rootUri = `skill://${skillPath}`;
     const skillMdUri = `${rootUri}/SKILL.md`;
 
     const allFiles = walkFiles(skillDir);
-    const skillResources = [];
+    const skillResources: Array<{ uri: string; digest: string; size: number }> = [];
 
     for (const f of allFiles) {
       const buf = fs.readFileSync(f.abs);
@@ -128,12 +157,11 @@ export function loadSkillsCatalog(rootDir = SKILLS_ROOT) {
       skillResources.push({ uri, digest, size });
     }
 
-    // Index every directory level (skill root + subdirectories) for `resources/directory/read`.
-    const indexDir = (absDir, dirUri) => {
+    const indexDir = (absDir: string, dirUri: string): void => {
       const children = fs
         .readdirSync(absDir, { withFileTypes: true })
         .sort((a, b) => a.name.localeCompare(b.name));
-      const directResources = [];
+      const directResources: SkillDirResource[] = [];
       for (const child of children) {
         const childAbs = path.join(absDir, child.name);
         const childUri = `${dirUri}/${child.name}`;
@@ -197,10 +225,9 @@ const ReadResourceDirectoryRequestSchema = z.object({
  * Registers SEP-2640 (`io.modelcontextprotocol/skills`) + base MCP Resources & Prompt
  * onto an `McpServer` instance.
  */
-export function registerMcpSkills(mcpServer, rootDir = SKILLS_ROOT) {
+export function registerMcpSkills(mcpServer: McpServer, rootDir = SKILLS_ROOT): SkillsCatalog {
   const initial = loadSkillsCatalog(rootDir);
 
-  // Register every skill file as a standard MCP resource (`resources/list` + `resources/read`).
   for (const file of initial.files.values()) {
     const resourceName = file.uri.replace(/^skill:\/\//, "");
     mcpServer.registerResource(
@@ -215,7 +242,6 @@ export function registerMcpSkills(mcpServer, rootDir = SKILLS_ROOT) {
         mimeType: file.mimeType,
       },
       async (uri) => {
-        // Re-read from disk so edits are reflected without stale cache mismatch on fresh gets.
         const current = loadSkillsCatalog(rootDir);
         const rec = current.files.get(uri.href);
         if (!rec) {
@@ -234,7 +260,6 @@ export function registerMcpSkills(mcpServer, rootDir = SKILLS_ROOT) {
     );
   }
 
-  // Register a standard MCP prompt as a fallback for hosts that haven't adopted SEP-2640 yet.
   for (const skill of initial.skills.values()) {
     mcpServer.registerPrompt(
       skill.frontmatter.name,
@@ -259,7 +284,6 @@ export function registerMcpSkills(mcpServer, rootDir = SKILLS_ROOT) {
     );
   }
 
-  // SEP-2640: skills/list
   mcpServer.server.setRequestHandler(ListSkillsRequestSchema, async () => {
     const current = loadSkillsCatalog(rootDir);
     return {
@@ -270,7 +294,6 @@ export function registerMcpSkills(mcpServer, rootDir = SKILLS_ROOT) {
     };
   });
 
-  // SEP-2640: skills/get
   mcpServer.server.setRequestHandler(GetSkillRequestSchema, async (req) => {
     const current = loadSkillsCatalog(rootDir);
     const skill = current.skills.get(req.params.uri);
@@ -285,10 +308,8 @@ export function registerMcpSkills(mcpServer, rootDir = SKILLS_ROOT) {
     };
   });
 
-  // SEP-2640 optional: resources/directory/read
   mcpServer.server.setRequestHandler(ReadResourceDirectoryRequestSchema, async (req) => {
     const current = loadSkillsCatalog(rootDir);
-    // SEP-2640: directory URIs have no trailing slash; non-directory or unknown URI -> -32602.
     const children = current.dirs.get(req.params.uri);
     if (!children) {
       throw new McpError(

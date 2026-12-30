@@ -1,20 +1,21 @@
 {
   "name": "t3-board-bridge",
-  "main": "src/bridge-daemon.mjs",
+  "main": "dist/bridge-daemon.js",
   "type": "module",
   "private": true,
   "scripts": {
-    "start": "node src/bridge-daemon.mjs"
-  },
-  "devDependencies": {
-    "@types/bun": "latest"
-  },
-  "peerDependencies": {
-    "typescript": "^5"
+    "build": "tsdown",
+    "typecheck": "tsc --noEmit",
+    "start": "node dist/bridge-daemon.js"
   },
   "dependencies": {
-    "@gitcodepublic/t3-hub": "file:../t3-hub",
+    "@gitcodepublic/t3-hub": "^0.3.0",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@vercel/board": "^0.88.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.3",
+    "tsdown": "^0.21.10",
+    "typescript": "^5.8.3"
   }
 }
