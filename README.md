@@ -41,7 +41,7 @@ Exposes 7 `board_*` MCP tools alongside the SEP-2640 MCP Skills extension (`skil
 
 ## Setup
 
-**Prerequisites:** Node.js 20+, T3 Code, and [`@gitcodepublic/t3-hub`](https://github.com/adityacodepublic/t3-hub).
+**Prerequisites:** Node.js 20+ and T3 Code.
 
 1. Clone, install, and build:
 
@@ -66,7 +66,7 @@ Exposes 7 `board_*` MCP tools alongside the SEP-2640 MCP Skills extension (`skil
 3. *(Optional)* Connect local T3 OAuth once via `t3-hub` to enable live mid-turn steering and `mode: "restart"`:
 
    ```sh
-   t3-hub auth
+   npx t3-hub auth
    ```
 
    Open the returned `authorizeUrl` on your local T3 server and approve it.
@@ -76,7 +76,7 @@ Exposes 7 `board_*` MCP tools alongside the SEP-2640 MCP Skills extension (`skil
 You don't need to start anything manually — on the first `board_*` tool call, `dist/mcp-stdio.js` registers `dist/bridge-daemon.js` with `t3-hub` (`ensureService`), which keeps it running while T3 Code is open and pauses it when T3 Code closes.
 
 - Start manually: `npm start`
-- Check logs via `t3-hub`: `t3-hub logs t3-board`
+- Check logs via `t3-hub`: `npx t3-hub logs t3-board`
 - Board Inspector UI: `http://127.0.0.1:4100`
 - Health check: `http://127.0.0.1:4100/health`
 - Local data: `.board/local.db` and `.bridge-state/` (both gitignored)
